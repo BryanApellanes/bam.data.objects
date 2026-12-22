@@ -86,6 +86,19 @@ public interface IObjectDataStorageManager
     IRawStorage GetRawStorage();
 
     /// <summary>
+    /// Gets the references from objects to raw values, which decide when deleting an object may remove a value.
+    /// </summary>
+    /// <returns>The raw value references.</returns>
+    IRawReferences GetRawReferences();
+
+    /// <summary>
+    /// Gets the full path of the directory that holds an object's properties.
+    /// </summary>
+    /// <param name="objectDataKey">The object's key.</param>
+    /// <returns>The object's storage directory.</returns>
+    string GetObjectStoragePath(IObjectDataKey objectDataKey);
+
+    /// <summary>
     /// Determines whether data has been written to the specified storage slot.
     /// </summary>
     /// <param name="slot">The storage slot to check.</param>

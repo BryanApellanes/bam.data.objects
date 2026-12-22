@@ -603,6 +603,91 @@ public class ObjectRepositoryShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void DeleteTheValuesOnlyTheDeletedObjectUsed()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(DeleteTheValuesOnlyTheDeletedObjectUsed));
+        CleanDirectory(root);
+
+        When.A<ObjectDataRepository>("deletes an object's values, keeping the ones another object shares (bam.data.objects#20)",
+            () => ConfigureTestRegistry(root).Get<ObjectDataRepository>(),
+            repository => DeleteTwoSharingObjects(repository, root, false))
+        .TheTest
+        .ShouldPass<RawValueOutcome>(AssertRawValues)
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void DeleteTheValuesOnlyTheDeletedObjectUsedWhenEncrypted()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(DeleteTheValuesOnlyTheDeletedObjectUsedWhenEncrypted));
+        CleanDirectory(root);
+
+        When.A<ObjectDataRepository>("deletes an object's encrypted values, keeping the shared ones",
+            () => ConfigureEncryptedTestRegistry(root).Get<ObjectDataRepository>(),
+            repository => DeleteTwoSharingObjects(repository, root, false))
+        .TheTest
+        .ShouldPass<RawValueOutcome>(AssertRawValues)
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepSharedValuesWrittenBeforeReferencesWereTracked()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(KeepSharedValuesWrittenBeforeReferencesWereTracked));
+        CleanDirectory(root);
+
+        When.A<ObjectDataRepository>("rebuilds the references of a store written before they were tracked, then deletes",
+            () => ConfigureTestRegistry(root).Get<ObjectDataRepository>(),
+            repository => DeleteTwoSharingObjects(repository, root, true))
+        .TheTest
+        .ShouldPass<RawValueOutcome>((because, outcome) =>
+        {
+            AssertRawValues(because, outcome);
+            because.ItsTrue("the rebuild marks the references complete", outcome.ReferencesComplete);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static RawValueOutcome DeleteTwoSharingObjects(ObjectDataRepository repository, string root, bool forgetReferences)
+    {
+        string sharedName = "shared-" + Guid.NewGuid().ToString("N");
+        TestRepoData first = repository.Create(new TestRepoData { Name = sharedName, Count = 7 });
+        TestRepoData second = repository.Create(new TestRepoData { Name = sharedName, Count = 7 });
+        string raw = Path.Combine(root, "raw");
+        string references = Path.Combine(root, "raw-refs");
+        if (forgetReferences && Directory.Exists(references))
+        {
+            Directory.Delete(references, true);
+        }
+
+        int beforeDelete = CountFiles(raw);
+        bool firstDeleted = repository.Delete(first);
+        int afterFirst = CountFiles(raw);
+        TestRepoData? survivor = repository.Retrieve<TestRepoData>(second.Id);
+        bool complete = File.Exists(Path.Combine(references, "complete"));
+        bool secondDeleted = repository.Delete(second);
+        return new RawValueOutcome(beforeDelete, firstDeleted, afterFirst, survivor?.Name == sharedName && survivor.Count == 7 && survivor.Uuid == second.Uuid,
+            secondDeleted, CountFiles(raw), CountFiles(references) - (File.Exists(Path.Combine(references, "complete")) ? 1 : 0), complete);
+    }
+
+    private static void AssertRawValues(Because because, RawValueOutcome outcome)
+    {
+        because.ItsTrue("both deletes succeed", outcome.FirstDeleted && outcome.SecondDeleted);
+        because.ItsTrue($"deleting the first object removes the values only it used ({outcome.BeforeDelete} -> {outcome.AfterFirst})", outcome.AfterFirst > 0 && outcome.AfterFirst < outcome.BeforeDelete);
+        because.ItsTrue("the second object still reads its shared and own values", outcome.SurvivorIntact);
+        because.ItsTrue($"deleting the second object leaves no values ({outcome.AfterSecond})", outcome.AfterSecond == 0);
+        because.ItsTrue($"and no references ({outcome.ReferencesLeft})", outcome.ReferencesLeft == 0);
+    }
+
+    private static int CountFiles(string directory)
+    {
+        return Directory.Exists(directory) ? Directory.GetFiles(directory, "*", SearchOption.AllDirectories).Length : 0;
+    }
+
     private static void CleanDirectory(string root)
     {
         if (Directory.Exists(root))
@@ -1074,4 +1159,6 @@ public class ObjectRepositoryShould : UnitTestMenuContainer
         int RevisionsAfterClear, int RevisionsAfterSecondUpdate, string? FirstRevision, string OldName, int OldNameMatches, int OldNameScanMatches);
 
     private sealed record UnreadableClearOutcome(int Revisions, bool Retrieved, string? Name);
+
+    private sealed record RawValueOutcome(int BeforeDelete, bool FirstDeleted, int AfterFirst, bool SurvivorIntact, bool SecondDeleted, int AfterSecond, int ReferencesLeft, bool ReferencesComplete);
 }

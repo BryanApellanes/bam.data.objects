@@ -85,6 +85,22 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
     }
 
     /// <inheritdoc />
+    public virtual IRawReferences GetRawReferences()
+    {
+        return new FsRawReferences(RootStorage.FullName!);
+    }
+
+    /// <inheritdoc />
+    public string GetObjectStoragePath(IObjectDataKey objectDataKey)
+    {
+        Args.ThrowIfNull(objectDataKey, nameof(objectDataKey));
+        Args.ThrowIfNullOrEmpty(objectDataKey.Key, $"{nameof(objectDataKey)}.Key");
+        List<string> parts = new List<string> { GetObjectStorageHolder(objectDataKey.TypeDescriptor).FullName! };
+        parts.AddRange(objectDataKey.Key!.Split(2));
+        return Path.Combine(parts.ToArray());
+    }
+
+    /// <inheritdoc />
     public bool IsSlotWritten(IStorageSlot slot)
     {
         return File.Exists(slot.FullName);
@@ -203,6 +219,7 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
             result.PointerStorageSlot = pointerSlottedStorage.Save(property.ToRawDataPointer());
 
             IRawData rawData = property.ToRawData();
+            GetRawReferences().Add(rawData.HashHexString, GetObjectStoragePath(objectDataKey));
             IRawStorage rawStorage = this.GetRawStorage();
             result.ValueStorageSlot = rawStorage.Save(rawData);
             result.RawData = rawData;
