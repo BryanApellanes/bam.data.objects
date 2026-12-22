@@ -27,7 +27,8 @@ public class FsRawReferencesShould : UnitTestMenuContainer
                 bool referencedAfterFirst = references.IsReferenced(hash);
                 bool lastAfterSecond = references.Release(hash, second);
                 bool lastAfterRepeat = references.Release(hash, second);
-                return new CountOutcome(lastAfterFirst, referencedAfterFirst, lastAfterSecond, references.IsReferenced(hash), lastAfterRepeat,
+                bool pruned = !Directory.EnumerateDirectories(references.ReferencesPath).Any();
+                return new CountOutcome(lastAfterFirst, referencedAfterFirst, lastAfterSecond, references.IsReferenced(hash), lastAfterRepeat, pruned,
                     references.GetOwner(first) == references.GetOwner(first + Path.DirectorySeparatorChar), references.GetOwner(first) != references.GetOwner(second));
             })
             .TheTest
@@ -36,6 +37,7 @@ public class FsRawReferencesShould : UnitTestMenuContainer
                 because.ItsTrue("adding the same object twice is one reference, so releasing it once leaves the other object's", !outcome.LastAfterFirst && outcome.ReferencedAfterFirst);
                 because.ItsTrue("releasing the last object's reference reports the value unreferenced", outcome.LastAfterSecond && !outcome.ReferencedAtEnd);
                 because.ItsTrue("releasing again still reports it unreferenced", outcome.LastAfterRepeat);
+                because.ItsTrue("no directory named after the value's hash is left", outcome.Pruned);
                 because.ItsTrue("an object's marker name ignores a trailing separator", outcome.OwnerStable);
                 because.ItsTrue("different objects get different markers", outcome.OwnersDiffer);
             })
@@ -94,7 +96,7 @@ public class FsRawReferencesShould : UnitTestMenuContainer
         return root;
     }
 
-    private sealed record CountOutcome(bool LastAfterFirst, bool ReferencedAfterFirst, bool LastAfterSecond, bool ReferencedAtEnd, bool LastAfterRepeat, bool OwnerStable, bool OwnersDiffer);
+    private sealed record CountOutcome(bool LastAfterFirst, bool ReferencedAfterFirst, bool LastAfterSecond, bool ReferencedAtEnd, bool LastAfterRepeat, bool Pruned, bool OwnerStable, bool OwnersDiffer);
 
     private sealed record RebuildOutcome(bool Complete, bool Referenced, bool IgnoredNonRevision, bool LastAfterRelease, bool NotRescanned);
 }

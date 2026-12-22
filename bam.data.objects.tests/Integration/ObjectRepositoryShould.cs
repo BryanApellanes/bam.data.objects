@@ -671,7 +671,8 @@ public class ObjectRepositoryShould : UnitTestMenuContainer
         bool complete = File.Exists(Path.Combine(references, "complete"));
         bool secondDeleted = repository.Delete(second);
         return new RawValueOutcome(beforeDelete, firstDeleted, afterFirst, survivor?.Name == sharedName && survivor.Count == 7 && survivor.Uuid == second.Uuid,
-            secondDeleted, CountFiles(raw), CountFiles(references) - (File.Exists(Path.Combine(references, "complete")) ? 1 : 0), complete);
+            secondDeleted, CountFiles(raw), CountFiles(references) - (File.Exists(Path.Combine(references, "complete")) ? 1 : 0), complete,
+            CountDirectories(raw) + CountDirectories(references));
     }
 
     private static void AssertRawValues(Because because, RawValueOutcome outcome)
@@ -681,6 +682,12 @@ public class ObjectRepositoryShould : UnitTestMenuContainer
         because.ItsTrue("the second object still reads its shared and own values", outcome.SurvivorIntact);
         because.ItsTrue($"deleting the second object leaves no values ({outcome.AfterSecond})", outcome.AfterSecond == 0);
         because.ItsTrue($"and no references ({outcome.ReferencesLeft})", outcome.ReferencesLeft == 0);
+        because.ItsTrue($"and no directories named after a value's hash ({outcome.DirectoriesLeft})", outcome.DirectoriesLeft == 0);
+    }
+
+    private static int CountDirectories(string directory)
+    {
+        return Directory.Exists(directory) ? Directory.GetDirectories(directory, "*", SearchOption.AllDirectories).Length : 0;
     }
 
     private static int CountFiles(string directory)
@@ -1160,5 +1167,5 @@ public class ObjectRepositoryShould : UnitTestMenuContainer
 
     private sealed record UnreadableClearOutcome(int Revisions, bool Retrieved, string? Name);
 
-    private sealed record RawValueOutcome(int BeforeDelete, bool FirstDeleted, int AfterFirst, bool SurvivorIntact, bool SecondDeleted, int AfterSecond, int ReferencesLeft, bool ReferencesComplete);
+    private sealed record RawValueOutcome(int BeforeDelete, bool FirstDeleted, int AfterFirst, bool SurvivorIntact, bool SecondDeleted, int AfterSecond, int ReferencesLeft, bool ReferencesComplete, int DirectoriesLeft);
 }

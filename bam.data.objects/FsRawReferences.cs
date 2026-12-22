@@ -8,7 +8,8 @@ namespace Bam.Data.Objects;
 /// File-system <see cref="IRawReferences"/>: one empty marker file per referring object, at
 /// <c>{root}/raw-refs/{segmented hash}/{owner}</c>, where the owner is the SHA-256 of the object directory's path
 /// relative to the root. A <c>complete</c> file at <c>{root}/raw-refs</c> says every pointer in
-/// <c>{root}/objects</c> has its marker.
+/// <c>{root}/objects</c> has its marker. A value's directories are removed once nothing refers to it, since their names
+/// spell its hash.
 /// </summary>
 public class FsRawReferences : IRawReferences
 {
@@ -39,10 +40,21 @@ public class FsRawReferences : IRawReferences
     public void Add(string hashHexString, string objectPath)
     {
         string directory = GetValueDirectory(hashHexString);
-        Directory.CreateDirectory(directory);
         string marker = Path.Combine(directory, GetOwner(objectPath));
-        if (!File.Exists(marker))
+        if (File.Exists(marker))
         {
+            return;
+        }
+
+        Directory.CreateDirectory(directory);
+        try
+        {
+            File.WriteAllBytes(marker, Array.Empty<byte>());
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // A release pruned the directory between the create and the write: make it again.
+            Directory.CreateDirectory(directory);
             File.WriteAllBytes(marker, Array.Empty<byte>());
         }
     }
@@ -57,7 +69,14 @@ public class FsRawReferences : IRawReferences
             File.Delete(marker);
         }
 
-        return !IsReferenced(hashHexString);
+        bool unreferenced = !IsReferenced(hashHexString);
+        if (unreferenced)
+        {
+            // The directory names spell the value's hash: leave none behind once nothing refers to it.
+            EmptyDirectories.Prune(directory, ReferencesPath);
+        }
+
+        return unreferenced;
     }
 
     /// <inheritdoc />
