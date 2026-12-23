@@ -15,8 +15,8 @@ namespace Bam.Data.Objects;
 /// Restoring a store: <c>objects</c>, <c>archive</c>, <c>raw</c> and <c>raw-refs</c> are restored together, from the
 /// same backup. Writes put the marker before the value and the value before the pointer, so any one backup is
 /// consistent. If only part is restored (say, <c>objects</c> from a newer backup than <c>raw-refs</c>), delete
-/// <c>raw-refs/complete</c> before the store is used: the next delete then rebuilds every marker from the stored
-/// pointers, rather than trusting markers that no longer match them (bam.data.objects#21 review).
+/// <c>raw-refs/complete</c> before the store is used. The next delete then rebuilds from the stored pointers: it adds
+/// every marker a restored pointer lacks, and a leftover marker only keeps a value longer (bam.data.objects#21 review).
 /// </para>
 /// </summary>
 public class FsRawReferences : IRawReferences
