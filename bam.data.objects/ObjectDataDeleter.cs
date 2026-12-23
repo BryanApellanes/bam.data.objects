@@ -1,4 +1,5 @@
 using System.Reflection;
+using Bam.Storage;
 
 namespace Bam.Data.Objects;
 
