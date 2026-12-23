@@ -239,6 +239,78 @@ public class ObjectDataArchivePurgerShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void GoOnWhenThePredicateThrows()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(GoOnWhenThePredicateThrows));
+        CleanDirectory(root);
+        ServiceRegistry registry = null!;
+
+        When.A<ObjectDataRepository>("reports an archived object whose predicate call throws and purges the rest (bam.data.objects#28 review)",
+            () =>
+            {
+                registry = ConfigureTestRegistry(root);
+                return registry.Get<ObjectDataRepository>();
+            },
+            repository =>
+            {
+                IObjectDataArchiver archiver = registry.Get<IObjectDataArchiver>();
+                string tag = Guid.NewGuid().ToString("N");
+                TestRepoData throwing = repository.Create(new TestRepoData { Name = "throws-" + tag, Count = 67 });
+                IObjectDataArchiveResult throwingArchive = archiver.ArchiveAsync(throwing).GetAwaiter().GetResult();
+                TestRepoData doomed = repository.Create(new TestRepoData { Name = "goes-" + tag, Count = 71 });
+                IObjectDataArchiveResult doomedArchive = archiver.ArchiveAsync(doomed).GetAwaiter().GetResult();
+
+                IObjectDataArchivePurgeResult purge = registry.Get<IObjectDataArchivePurger>()
+                    .PurgeAsync<TestRepoData>(data => data.Name == throwing.Name ? throw new InvalidOperationException("no") : true)
+                    .GetAwaiter().GetResult();
+                return new ThrowingPredicateOutcome(purge.Success, purge.Purged, purge.Unreadable.Count,
+                    purge.Unreadable.Count == 1 && purge.Unreadable[0].Contains("predicate"),
+                    Directory.Exists(throwingArchive.ArchivePath), Directory.Exists(doomedArchive.ArchivePath));
+            })
+        .TheTest
+        .ShouldPass<ThrowingPredicateOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the other archived object is purged ({outcome.Purged})", outcome.Purged == 1 && !outcome.DoomedExists);
+            because.ItsTrue("the throwing one is reported unreadable, naming the predicate, and kept", outcome.Unreadable == 1 && outcome.NamesPredicate && outcome.ThrowingKept);
+            because.ItsTrue("so the purge doesn't report success", !outcome.Success);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RemoveAnEmptyDirectoryAPurgeLeftBehind()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(RemoveAnEmptyDirectoryAPurgeLeftBehind));
+        CleanDirectory(root);
+        ServiceRegistry registry = null!;
+
+        When.A<ObjectDataRepository>("removes an empty archive directory left by an interrupted purge (bam.data.objects#28 review)",
+            () =>
+            {
+                registry = ConfigureTestRegistry(root);
+                return registry.Get<ObjectDataRepository>();
+            },
+            repository =>
+            {
+                string leftover = Path.Combine(ArchivePaths.GetTypeDirectory(root, typeof(TestRepoData)), "left-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(leftover);
+                IObjectDataArchivePurgeResult purge = registry.Get<IObjectDataArchivePurger>()
+                    .PurgeAsync<TestRepoData>(_ => false).GetAwaiter().GetResult();
+                return new LeftoverOutcome(purge.Success, purge.Purged, Directory.Exists(leftover),
+                    Directory.Exists(Path.Combine(root, "archive", "objects")) ? Directory.GetFileSystemEntries(Path.Combine(root, "archive", "objects")).Length : 0);
+            })
+        .TheTest
+        .ShouldPass<LeftoverOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the purge succeeds without counting it", outcome.Success && outcome.Purged == 0);
+            because.ItsTrue($"the empty directory and its empty parents are gone ({outcome.ArchiveEntriesLeft} left)", !outcome.LeftoverExists && outcome.ArchiveEntriesLeft == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
     private static bool ArchivedValuesReadable(ServiceRegistry registry, string archivePath)
     {
         IRawStorage raw = registry.Get<IObjectDataStorageManager>().GetRawStorage();
@@ -305,6 +377,10 @@ public class ObjectDataArchivePurgerShould : UnitTestMenuContainer
     private sealed record PurgeOutcome(bool Success, int Purged, bool DoomedArchiveExists, bool KeptArchiveReadable, bool LiveReadsBack, int RawRemoved, bool RerunFindsNothing);
 
     private sealed record EmptiedOutcome(bool Success, int Purged, int RawLeft, int ReferenceDirectoriesLeft, int ArchiveEntriesLeft);
+
+    private sealed record ThrowingPredicateOutcome(bool Success, int Purged, int Unreadable, bool NamesPredicate, bool ThrowingKept, bool DoomedExists);
+
+    private sealed record LeftoverOutcome(bool Success, int Purged, bool LeftoverExists, int ArchiveEntriesLeft);
 
     private sealed record HalfPurgeOutcome(int FirstFailures, bool Marked, bool SecondSuccess, int SecondPurged, int SecondUnreadable, bool ArchiveExists, int RawLeft, int ReferenceDirectoriesLeft);
 

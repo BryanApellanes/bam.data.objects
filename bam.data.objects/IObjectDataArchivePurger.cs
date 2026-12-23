@@ -12,7 +12,8 @@ public interface IObjectDataArchivePurger
     /// Safe to run again: a rerun finds whatever a failed run left.
     /// </summary>
     /// <typeparam name="T">The archived objects' type.</typeparam>
-    /// <param name="match">Decides, from an archived object's latest values, whether it's purged.</param>
+    /// <param name="match">Decides, from an archived object's latest values, whether it's purged. If it throws, the
+    /// object is reported in <see cref="IObjectDataArchivePurgeResult.Unreadable"/> and the purge goes on.</param>
     /// <returns>How many archived objects were purged, and any failures.</returns>
     Task<IObjectDataArchivePurgeResult> PurgeAsync<T>(Func<T, bool> match) where T : class;
 }

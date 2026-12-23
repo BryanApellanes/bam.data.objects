@@ -17,7 +17,8 @@ public class ObjectDataArchivePurger : IObjectDataArchivePurger
     /// <summary>
     /// The name of the file that marks an archive directory as being purged.
     /// </summary>
-    public const string PurgeMark = "purging";
+    /// <remarks>It starts with a dot, so no property directory can have the same name, on any file system.</remarks>
+    public const string PurgeMark = ".purging";
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ObjectDataArchivePurger"/> class.
@@ -55,26 +56,34 @@ public class ObjectDataArchivePurger : IObjectDataArchivePurger
             bool marked = File.Exists(mark);
             if (!marked)
             {
-                // A child with no pointer for any property of T isn't an archived T: it may be the directory of a
-                // type whose namespace continues this type's full name.
-                if (!HoldsPointerOf<T>(archivePath))
-                {
-                    continue;
-                }
-
-                T archived;
+                string stage = "reading it";
                 try
                 {
-                    archived = ReadArchived<T>(archivePath, rawStorage);
+                    // An empty child is what's left when a purge removed the mark but not the directory.
+                    if (!Directory.EnumerateFileSystemEntries(archivePath).Any())
+                    {
+                        Directory.Delete(archivePath);
+                        EmptyDirectories.Prune(typeDirectory, ArchivePaths.GetObjectsDirectory(rootPath));
+                        continue;
+                    }
+
+                    // A child with no pointer for any property of T isn't an archived T: it may be the directory of
+                    // a type whose namespace continues this type's full name.
+                    if (!HoldsPointerOf<T>(archivePath))
+                    {
+                        continue;
+                    }
+
+                    T archived = ReadArchived<T>(archivePath, rawStorage);
+                    stage = "the predicate";
+                    if (!match(archived))
+                    {
+                        continue;
+                    }
                 }
                 catch (Exception ex)
                 {
-                    result.AddUnreadable(archivePath, ex.GetBaseException().Message);
-                    continue;
-                }
-
-                if (!match(archived))
-                {
+                    result.AddUnreadable(archivePath, $"{stage} threw: {ex.GetBaseException().Message}");
                     continue;
                 }
             }
