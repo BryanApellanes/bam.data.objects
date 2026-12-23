@@ -4,8 +4,9 @@ using Bam.Storage;
 namespace Bam.Data.Objects.Tests.TestClasses;
 
 /// <summary>
-/// An <see cref="FsObjectDataStorageManager"/> that can fail raw deletes and fake a concurrent reference, to pin the
-/// deleter's retry and restore paths (bam.data.objects#21 review).
+/// An <see cref="FsObjectDataStorageManager"/> that can fail raw saves, pointer saves and raw deletes, and fake a
+/// concurrent reference, to pin the deleter's retry and restore paths and the undo of a failed write
+/// (bam.data.objects#21 review).
 /// </summary>
 public class FaultingObjectDataStorageManager : FsObjectDataStorageManager
 {
@@ -23,6 +24,21 @@ public class FaultingObjectDataStorageManager : FsObjectDataStorageManager
     /// as if another object had written it meanwhile.
     /// </summary>
     public bool ReferenceAfterRelease { get; set; }
+
+    /// <summary>
+    /// Gets or sets how many raw value saves still throw <see cref="IOException"/>.
+    /// </summary>
+    public int FailingRawSaves { get; set; }
+
+    /// <summary>
+    /// Gets or sets how many pointer saves still throw <see cref="IOException"/>.
+    /// </summary>
+    public int FailingPointerSaves { get; set; }
+
+    public override ISlottedStorage GetObjectStorage(IStorageHolder storageIdentifier)
+    {
+        return new FaultingSlottedStorage(base.GetObjectStorage(storageIdentifier), this);
+    }
 
     public override IRawStorage GetRawStorage()
     {
@@ -45,7 +61,16 @@ public class FaultingObjectDataStorageManager : FsObjectDataStorageManager
             _owner = owner;
         }
 
-        public IStorageSlot Save(IRawData rawData) => _inner.Save(rawData);
+        public IStorageSlot Save(IRawData rawData)
+        {
+            if (_owner.FailingRawSaves > 0)
+            {
+                _owner.FailingRawSaves--;
+                throw new IOException("the disk refused the value");
+            }
+
+            return _inner.Save(rawData);
+        }
 
         public IRawData LoadHashHexString(string hashHexString) => _inner.LoadHashHexString(hashHexString);
 
@@ -59,6 +84,45 @@ public class FaultingObjectDataStorageManager : FsObjectDataStorageManager
 
             return _inner.DeleteHashHexString(hashHexString);
         }
+    }
+
+    private sealed class FaultingSlottedStorage : ISlottedStorage
+    {
+        private readonly ISlottedStorage _inner;
+        private readonly FaultingObjectDataStorageManager _owner;
+
+        public FaultingSlottedStorage(ISlottedStorage inner, FaultingObjectDataStorageManager owner)
+        {
+            _inner = inner;
+            _owner = owner;
+        }
+
+        public IStorageHolder RootHolder => _inner.RootHolder;
+
+        public IStorageSlot CurrentSlot
+        {
+            get => _inner.CurrentSlot;
+            set => _inner.CurrentSlot = value;
+        }
+
+        public IStorageSlot GetSlot(string relativePath) => _inner.GetSlot(relativePath);
+
+        public IStorageSlot Save(IStorageSlot slot, IRawData rawData) => _inner.Save(slot, rawData);
+
+        public IStorageSlot Save(IRawData rawData)
+        {
+            if (_owner.FailingPointerSaves > 0)
+            {
+                _owner.FailingPointerSaves--;
+                throw new IOException("the disk refused the pointer");
+            }
+
+            return _inner.Save(rawData);
+        }
+
+        public IRawData LoadHashHexString(string hashHexString) => _inner.LoadHashHexString(hashHexString);
+
+        public bool DeleteHashHexString(string hashHexString) => _inner.DeleteHashHexString(hashHexString);
     }
 
     private sealed class RacingReferences : IRawReferences

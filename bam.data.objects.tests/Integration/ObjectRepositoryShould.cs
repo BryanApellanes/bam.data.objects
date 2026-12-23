@@ -721,6 +721,62 @@ public class ObjectRepositoryShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void UndoAWriteWhoseValueSaveFailed()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(UndoAWriteWhoseValueSaveFailed));
+        FailedWriteShouldLeaveNothing(root, "a value save", manager => manager.FailingRawSaves = 1);
+    }
+
+    [UnitTest]
+    public void UndoAWriteWhosePointerSaveFailed()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(UndoAWriteWhosePointerSaveFailed));
+        FailedWriteShouldLeaveNothing(root, "a pointer save", manager => manager.FailingPointerSaves = 1);
+    }
+
+    private static void FailedWriteShouldLeaveNothing(string root, string fault, Action<FaultingObjectDataStorageManager> arm)
+    {
+        CleanDirectory(root);
+        FaultingObjectDataStorageManager manager = null!;
+
+        When.A<ObjectDataRepository>($"creates an object while {fault} fails, then deletes it (#21 review r2)",
+            () =>
+            {
+                ServiceRegistry registry = ConfigureTestRegistry(root);
+                manager = new FaultingObjectDataStorageManager(registry.Get<IRootStorageHolder>(), registry.Get<IObjectDataFactory>());
+                registry.For<IObjectDataStorageManager>().UseSingleton(manager);
+                return registry.Get<ObjectDataRepository>();
+            },
+            repository =>
+            {
+                TestRepoData data = new TestRepoData { Name = "undo-" + Guid.NewGuid().ToString("N"), Count = 29 };
+                arm(manager);
+                TestRepoData? created = null;
+                try
+                {
+                    created = repository.Create(data);
+                }
+                catch (Exception)
+                {
+                    // A failed write may surface as an exception or as a partly written object; either way, delete it.
+                }
+
+                bool faultFired = manager.FailingRawSaves == 0 && manager.FailingPointerSaves == 0;
+                bool deleted = repository.Delete(created ?? data);
+                return new FailedWriteOutcome(faultFired, deleted, CountFiles(Path.Combine(root, "raw")), CountDirectories(Path.Combine(root, "raw-refs")));
+            })
+        .TheTest
+        .ShouldPass<FailedWriteOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the fault fired", outcome.FaultFired);
+            because.ItsTrue("the delete succeeds", outcome.Deleted);
+            because.ItsTrue($"and leaves no values ({outcome.RawLeft}) and no reference directories ({outcome.ReferenceDirectoriesLeft})", outcome.RawLeft == 0 && outcome.ReferenceDirectoriesLeft == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void RestoreAValueAnotherObjectReferencedMeanwhile()
     {
         string root = Path.Combine(Environment.CurrentDirectory, nameof(RestoreAValueAnotherObjectReferencedMeanwhile));
@@ -1380,6 +1436,8 @@ public class ObjectRepositoryShould : UnitTestMenuContainer
     private sealed record RetryOutcome(bool FirstDeleted, bool StillThere, bool SecondDeleted, int RawLeft, int ReferenceDirectoriesLeft);
 
     private sealed record RestoreOutcome(bool Deleted, int Before, int After);
+
+    private sealed record FailedWriteOutcome(bool FaultFired, bool Deleted, int RawLeft, int ReferenceDirectoriesLeft);
 
     private sealed record ArchiveValuesOutcome(bool Deleted, bool ReadableAfterDeletes, bool ReadableAfterRebuild);
 

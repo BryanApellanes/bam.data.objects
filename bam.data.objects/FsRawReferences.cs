@@ -18,6 +18,10 @@ namespace Bam.Data.Objects;
 /// <c>raw-refs/complete</c> before the store is used. The next delete then rebuilds from the stored pointers: it adds
 /// every marker a restored pointer lacks, and a leftover marker only keeps a value longer (bam.data.objects#21 review).
 /// </para>
+/// <para>
+/// The same goes for a store that any build older than this one wrote to after <c>complete</c> was written: older builds
+/// save values without markers, so delete <c>raw-refs/complete</c> before this build deletes anything (see the README).
+/// </para>
 /// </summary>
 public class FsRawReferences : IRawReferences
 {

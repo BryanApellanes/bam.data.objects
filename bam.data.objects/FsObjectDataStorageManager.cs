@@ -204,6 +204,7 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
             ObjectDataKey = objectDataKey,
             Property = property,
         };
+        string? addedHash = null;
         try
         {
             PropertyWriteStarted?.Invoke(this, new ObjectDataStorageEventArgs()
@@ -213,9 +214,12 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
             
             // The reference marker comes first, then the value, then the pointer. At every step the store is safe: a
             // crash or a backup taken part way can leave a marker or a value nothing points to, which only keeps a
-            // value, but never a pointer without its marker, which would let a delete remove a value still in use.
+            // value, but never a pointer without its marker, which would let a delete remove a value still in use. A
+            // write that fails with an exception undoes its marker and value (UndoFailedWrite); only a crash leaves
+            // them, and they stay until the object is deleted.
             IRawData rawData = property.ToRawData();
             GetRawReferences().Add(rawData.HashHexString, GetObjectStoragePath(objectDataKey));
+            addedHash = rawData.HashHexString;
             IRawStorage rawStorage = this.GetRawStorage();
             result.ValueStorageSlot = rawStorage.Save(rawData);
 
@@ -235,6 +239,15 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
                 ? ex.GetBaseException().Message
                 : ex.GetMessageAndStackTrace();
             result.Status = PropertyWriteResults.Failed;
+            if (addedHash is not null)
+            {
+                string? undoFailure = UndoFailedWrite(addedHash, GetObjectStoragePath(objectDataKey));
+                if (undoFailure is not null)
+                {
+                    result.Message += $" (and undoing the write failed: {undoFailure})";
+                }
+            }
+
             PropertyWriteException?.Invoke(this, new ObjectDataStorageEventArgs()
             {
                 PropertyWriteResult = result,
@@ -243,6 +256,41 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Undoes the marker a failed write added, and the value if nothing else refers to it (bam.data.objects#21 review).
+    /// The marker stays when one of the object's stored pointers already names the value, as when an earlier revision
+    /// holds the same content or the pointer was saved before the failure. Whether anything else refers to the value
+    /// is decided the way a delete decides it: references are made complete first, so a value written before they were
+    /// tracked is never taken for unused.
+    /// </summary>
+    /// <param name="hashHexString">The hash of the value the failed write was storing.</param>
+    /// <param name="objectStoragePath">The object's storage directory.</param>
+    /// <returns>Null when the undo finished or wasn't needed; otherwise why it didn't finish. What's left only keeps a
+    /// value until the object is deleted.</returns>
+    protected virtual string? UndoFailedWrite(string hashHexString, string objectStoragePath)
+    {
+        try
+        {
+            if (ObjectPointers.GetHashes(objectStoragePath).Contains(hashHexString))
+            {
+                return null;
+            }
+
+            IRawReferences references = GetRawReferences();
+            references.EnsureComplete();
+            if (references.Release(hashHexString, objectStoragePath))
+            {
+                GetRawStorage().DeleteHashHexString(hashHexString);
+            }
+
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex.GetBaseException().Message;
+        }
     }
 
     /// <inheritdoc />
