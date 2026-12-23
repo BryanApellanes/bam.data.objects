@@ -16,6 +16,8 @@ The value itself is stored in a dat file at the following location:
 
 Values are content-addressed, so two objects with the same value share one stored copy. An empty marker file per referring object, under `{RootStorage}/raw-refs/{segmented hash}/`, records who uses each value. Deleting an object releases its markers and deletes each value nothing else refers to (bam.data.objects#20).
 
+Archived objects keep their values: archiving moves an object's markers to an owner named for its archive path. `IObjectDataArchivePurger.PurgeAsync<T>(match)` removes archived objects a predicate matches, for good. It releases their values the same way, so a value another live or archived object uses stays (bam.data.objects#24).
+
 `{RootStorage}/raw-refs/complete` says every stored pointer has its marker. When it's missing, the next delete scans the store and adds the markers first.
 
 **Operators:**

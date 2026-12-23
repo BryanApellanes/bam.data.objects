@@ -111,14 +111,7 @@ public class ObjectDataArchiver : IObjectDataArchiver
     /// </summary>
     private string GetArchivePath(TypeDescriptor typeDescriptor, string key)
     {
-        List<string> parts = new List<string>();
-        parts.Add(StorageManager.GetRootStorageHolder().FullName!);
-        parts.Add("archive");
-        parts.Add("objects");
-        string fullName = typeDescriptor.Type.FullName ?? "UNSPECIFIED_TYPE_NAME";
-        parts.AddRange(fullName.Split('.'));
-        parts.Add(key);
-        string basePath = Path.Combine(parts.ToArray());
+        string basePath = Path.Combine(ArchivePaths.GetTypeDirectory(StorageManager.GetRootStorageHolder().FullName!, typeDescriptor.Type), key);
 
         string archivePath = basePath;
         int ordinal = 0;
