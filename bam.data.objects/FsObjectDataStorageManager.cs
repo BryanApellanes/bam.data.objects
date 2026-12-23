@@ -66,12 +66,8 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
     /// <inheritdoc />
     public IPropertyStorageHolder GetPropertyStorageHolder(IPropertyDescriptor propertyDescriptor)
     {
-        List<string> parts = new List<string>();
         ITypeStorageHolder typeStorageHolder = GetObjectStorageHolder(propertyDescriptor.ObjectDataKey.TypeDescriptor);
-        parts.Add(typeStorageHolder.FullName!);
-        parts.AddRange(propertyDescriptor.ObjectDataKey.Key!.Split(2));
-        parts.Add(propertyDescriptor.PropertyName);
-        return new PropertyStorageHolder(Path.Combine(parts.ToArray()))
+        return new PropertyStorageHolder(Path.Combine(GetObjectStoragePath(propertyDescriptor.ObjectDataKey), propertyDescriptor.PropertyName))
         {
             PropertyName = propertyDescriptor.PropertyName,
             TypeStorageHolder = typeStorageHolder
@@ -82,6 +78,22 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
     public virtual IRawStorage GetRawStorage()
     {
         return GetObjectStorage(new DirectoryStorageHolder(Path.Combine(RootStorage.FullName!, "raw")));
+    }
+
+    /// <inheritdoc />
+    public virtual IRawReferences GetRawReferences()
+    {
+        return new FsRawReferences(RootStorage.FullName!);
+    }
+
+    /// <inheritdoc />
+    public virtual string GetObjectStoragePath(IObjectDataKey objectDataKey)
+    {
+        Args.ThrowIfNull(objectDataKey, nameof(objectDataKey));
+        Args.ThrowIfNullOrEmpty(objectDataKey.Key, $"{nameof(objectDataKey)}.Key");
+        List<string> parts = new List<string> { GetObjectStorageHolder(objectDataKey.TypeDescriptor).FullName! };
+        parts.AddRange(objectDataKey.Key!.Split(2));
+        return Path.Combine(parts.ToArray());
     }
 
     /// <inheritdoc />
@@ -192,6 +204,7 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
             ObjectDataKey = objectDataKey,
             Property = property,
         };
+        IRawData? addedValue = null;
         try
         {
             PropertyWriteStarted?.Invoke(this, new ObjectDataStorageEventArgs()
@@ -199,12 +212,19 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
                 PropertyWriteResult = result
             });
             
-            ISlottedStorage pointerSlottedStorage = this.GetObjectStorage(revisionSlot);
-            result.PointerStorageSlot = pointerSlottedStorage.Save(property.ToRawDataPointer());
-
+            // The reference marker comes first, then the value, then the pointer. At every step the store is safe: a
+            // crash or a backup taken part way can leave a marker or a value nothing points to, which only keeps a
+            // value, but never a pointer without its marker, which would let a delete remove a value still in use. A
+            // write that fails with an exception undoes its marker and value (UndoFailedWrite); only a crash leaves
+            // them, and they stay until the object is deleted.
             IRawData rawData = property.ToRawData();
+            GetRawReferences().Add(rawData.HashHexString, GetObjectStoragePath(objectDataKey));
+            addedValue = rawData;
             IRawStorage rawStorage = this.GetRawStorage();
             result.ValueStorageSlot = rawStorage.Save(rawData);
+
+            ISlottedStorage pointerSlottedStorage = this.GetObjectStorage(revisionSlot);
+            result.PointerStorageSlot = pointerSlottedStorage.Save(property.ToRawDataPointer());
             result.RawData = rawData;
             result.Status = PropertyWriteResults.Success;
             
@@ -219,6 +239,15 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
                 ? ex.GetBaseException().Message
                 : ex.GetMessageAndStackTrace();
             result.Status = PropertyWriteResults.Failed;
+            if (addedValue is not null)
+            {
+                string? undoFailure = UndoFailedWrite(addedValue, GetObjectStoragePath(objectDataKey));
+                if (undoFailure is not null)
+                {
+                    result.Message += $" (and undoing the write failed: {undoFailure})";
+                }
+            }
+
             PropertyWriteException?.Invoke(this, new ObjectDataStorageEventArgs()
             {
                 PropertyWriteResult = result,
@@ -227,6 +256,38 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Undoes the marker a failed write added, and the value if nothing else refers to it (bam.data.objects#21 review).
+    /// The marker stays when one of the object's stored pointers already names the value, as when an earlier revision
+    /// holds the same content or the pointer was saved before the failure. Otherwise the value is released through
+    /// <see cref="RawValueRelease"/>, the same path a delete takes: references are made complete first, so a value
+    /// written before they were tracked is never taken for unused, and a value another object references meanwhile is
+    /// saved again.
+    /// </summary>
+    /// <param name="value">The value the failed write was storing.</param>
+    /// <param name="objectStoragePath">The object's storage directory.</param>
+    /// <returns>Null when the undo finished or wasn't needed; otherwise why it didn't finish. What's left only keeps a
+    /// value until the object is deleted.</returns>
+    protected virtual string? UndoFailedWrite(IRawData value, string objectStoragePath)
+    {
+        try
+        {
+            if (ObjectPointers.GetHashes(objectStoragePath).Contains(value.HashHexString))
+            {
+                return null;
+            }
+
+            IRawReferences references = GetRawReferences();
+            references.EnsureComplete();
+            RawValueRelease.Release(references, GetRawStorage(), value.HashHexString, objectStoragePath, value);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex.GetBaseException().Message;
+        }
     }
 
     /// <inheritdoc />
@@ -258,10 +319,7 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
             {
                 result.AddPropertyWriteResult(this.WriteProperty(cleared));
             }
-            ITypeStorageHolder typeHolder = GetObjectStorageHolder(objectDataKey.TypeDescriptor);
-            List<string> keyParts = new List<string> { typeHolder.FullName! };
-            keyParts.AddRange(objectDataKey.Key!.Split(2));
-            result.KeySlot = new FsStorageSlot(new DirectoryStorageHolder(Path.Combine(keyParts.ToArray())), "key");
+            result.KeySlot = new FsStorageSlot(new DirectoryStorageHolder(GetObjectStoragePath(objectDataKey)), "key");
         }
         catch (Exception ex)
         {

@@ -45,16 +45,26 @@ public class ObjectDataArchiver : IObjectDataArchiver
             ulong id = CompositeKeyCalculator.CalculateULongKey(data);
 
             // Move the object's property storage directory into the archive area.
-            ITypeStorageHolder typeHolder = StorageManager.GetObjectStorageHolder(data.TypeDescriptor.Type);
-            List<string> keyParts = new List<string> { typeHolder.FullName! };
-            keyParts.AddRange(objectDataKey.Key!.Split(2));
-            string objectStoragePath = Path.Combine(keyParts.ToArray());
-
+            string objectStoragePath = StorageManager.GetObjectStoragePath(objectDataKey);
             string archivePath = GetArchivePath(data.TypeDescriptor, objectDataKey.Key!);
             if (Directory.Exists(objectStoragePath))
             {
+                // The archived object keeps its values: its markers move to an owner named for the archive path, so a
+                // later object at the same key, once deleted, can't release them (bam.data.objects#21 review). The
+                // archive's markers go first: a crash before the move leaves extra markers, which only keeps values.
+                IRawReferences references = StorageManager.GetRawReferences();
+                HashSet<string> valueHashes = ObjectPointers.GetHashes(objectStoragePath);
+                foreach (string hash in valueHashes)
+                {
+                    references.Add(hash, archivePath);
+                }
+
                 Directory.CreateDirectory(Path.GetDirectoryName(archivePath)!);
                 Directory.Move(objectStoragePath, archivePath);
+                foreach (string hash in valueHashes)
+                {
+                    references.Release(hash, objectStoragePath);
+                }
             }
 
             // Remove the id index entry so live enumerations no longer surface the object.

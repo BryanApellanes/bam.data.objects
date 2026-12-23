@@ -1,4 +1,5 @@
 using System.Reflection;
+using Bam.Storage;
 
 namespace Bam.Data.Objects;
 
@@ -39,11 +40,16 @@ public class ObjectDataDeleter : IObjectDataDeleter
             IObjectDataKey objectDataKey = data.GetObjectKey();
             ulong id = CompositeKeyCalculator.CalculateULongKey(data);
 
+            string objectStoragePath = StorageManager.GetObjectStoragePath(objectDataKey);
+
+            // Release the values first, from what's stored rather than the instance's properties, so cleared and unset
+            // properties count, and so a delete that fails part way still has its pointers and a retry finishes it
+            // (bam.data.objects#20, #21 review). Values written before references were tracked get theirs first.
+            IRawReferences references = StorageManager.GetRawReferences();
+            references.EnsureComplete();
+            ReleaseValues(references, ObjectPointers.GetHashes(objectStoragePath), objectStoragePath);
+
             // Delete the object's property storage directory
-            ITypeStorageHolder typeHolder = StorageManager.GetObjectStorageHolder(objectDataKey.TypeDescriptor);
-            List<string> keyParts = new List<string> { typeHolder.FullName! };
-            keyParts.AddRange(objectDataKey.Key!.Split(2));
-            string objectStoragePath = Path.Combine(keyParts.ToArray());
             if (Directory.Exists(objectStoragePath))
             {
                 Directory.Delete(objectStoragePath, true);
@@ -78,6 +84,21 @@ public class ObjectDataDeleter : IObjectDataDeleter
                     ? ex.GetBaseException().Message
                     : ex.GetMessageAndStackTrace()
             };
+        }
+    }
+
+    /// <summary>
+    /// Releases the deleted object's reference to each value and deletes the values nothing else refers to. A value
+    /// is read before it's deleted; if another object recorded a reference in the meantime, the value is saved
+    /// again, so a concurrent write can't lose it. Between the delete and the save, a concurrent read of that other
+    /// object sees the property as unreadable, and a crash in that window loses the value.
+    /// </summary>
+    private void ReleaseValues(IRawReferences references, IEnumerable<string> valueHashes, string objectStoragePath)
+    {
+        IRawStorage rawStorage = StorageManager.GetRawStorage();
+        foreach (string hash in valueHashes)
+        {
+            RawValueRelease.Release(references, rawStorage, hash, objectStoragePath);
         }
     }
 
