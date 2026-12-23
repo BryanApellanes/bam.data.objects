@@ -31,7 +31,8 @@ public class FaultingObjectDataStorageManager : FsObjectDataStorageManager
     public int FailingRawSaves { get; set; }
 
     /// <summary>
-    /// Gets or sets how many pointer saves still throw <see cref="IOException"/>.
+    /// Gets or sets how many property pointer saves still throw <see cref="IOException"/>. Only a save into a property
+    /// revision slot counts, so the search index and other object-storage writes go through.
     /// </summary>
     public int FailingPointerSaves { get; set; }
 
@@ -123,7 +124,7 @@ public class FaultingObjectDataStorageManager : FsObjectDataStorageManager
 
         public IStorageSlot Save(IRawData rawData)
         {
-            if (_owner.FailingPointerSaves > 0)
+            if (_owner.FailingPointerSaves > 0 && _inner.CurrentSlot is IPropertyStorageRevisionSlot)
             {
                 _owner.FailingPointerSaves--;
                 throw new IOException("the disk refused the pointer");
