@@ -734,6 +734,109 @@ public class ObjectRepositoryShould : UnitTestMenuContainer
         FailedWriteShouldLeaveNothing(root, "a pointer save", manager => manager.FailingPointerSaves = 1);
     }
 
+    [UnitTest]
+    public void RestoreAValueReferencedWhileAFailedWriteIsUndone()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(RestoreAValueReferencedWhileAFailedWriteIsUndone));
+        string control = root + "-control";
+        CleanDirectory(root);
+        CleanDirectory(control);
+        FaultingObjectDataStorageManager manager = null!;
+
+        When.A<ObjectDataRepository>("undoes a failed write while another object references its value (#21 review r3)",
+            () =>
+            {
+                ServiceRegistry registry = ConfigureTestRegistry(root);
+                manager = new FaultingObjectDataStorageManager(registry.Get<IRootStorageHolder>(), registry.Get<IObjectDataFactory>());
+                registry.For<IObjectDataStorageManager>().UseSingleton(manager);
+                return registry.Get<ObjectDataRepository>();
+            },
+            repository =>
+            {
+                string name = "race-" + Guid.NewGuid().ToString("N");
+                ObjectDataRepository clean = ConfigureTestRegistry(control).Get<ObjectDataRepository>();
+                clean.Create(new TestRepoData { Name = name, Count = 31 });
+                int expected = CountFiles(Path.Combine(control, "raw"));
+
+                // Every pointer save fails, so every value's write is undone, and each undo's release sees a reference
+                // appear right after it, as if another object had written the same value meanwhile.
+                manager.FailingPointerSaves = 1000;
+                manager.ReferenceAfterRelease = true;
+                try
+                {
+                    repository.Create(new TestRepoData { Name = name, Count = 31 });
+                }
+                catch (Exception)
+                {
+                    // The failed create may throw or report failure; only what's stored matters here.
+                }
+
+                return new RacedUndoOutcome(expected, CountFiles(Path.Combine(root, "raw")));
+            })
+        .TheTest
+        .ShouldPass<RacedUndoOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"every value the racing object refers to is still stored ({outcome.Stored} of {outcome.Expected})", outcome.Expected > 0 && outcome.Stored == outcome.Expected);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepTheEarlierRevisionWhenARewriteFails()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(KeepTheEarlierRevisionWhenARewriteFails));
+        CleanDirectory(root);
+        FaultingObjectDataStorageManager manager = null!;
+
+        When.A<ObjectDataRepository>("fails to rewrite an object whose values haven't changed, then deletes it (#21 review r3)",
+            () =>
+            {
+                ServiceRegistry registry = ConfigureTestRegistry(root);
+                manager = new FaultingObjectDataStorageManager(registry.Get<IRootStorageHolder>(), registry.Get<IObjectDataFactory>());
+                registry.For<IObjectDataStorageManager>().UseSingleton(manager);
+                return registry.Get<ObjectDataRepository>();
+            },
+            repository =>
+            {
+                string name = "rewrite-" + Guid.NewGuid().ToString("N");
+                TestRepoData created = repository.Create(new TestRepoData { Name = name, Count = 37 });
+                int rawBefore = CountFiles(Path.Combine(root, "raw"));
+                int markersBefore = CountFiles(Path.Combine(root, "raw-refs"));
+
+                // Every pointer save of the rewrite fails. The unchanged values are named by the first revision's
+                // pointers, so their undo must keep both the marker and the value.
+                manager.FailingPointerSaves = 1000;
+                try
+                {
+                    repository.Update(created);
+                }
+                catch (Exception)
+                {
+                    // The failed update may throw or report failure; the first revision must still read back.
+                }
+
+                manager.FailingPointerSaves = 0;
+                TestRepoData? read = repository.Retrieve<TestRepoData>(created.Id);
+                bool readsBack = read is not null && read.Name == name && read.Count == 37;
+                bool valuesKept = CountFiles(Path.Combine(root, "raw")) == rawBefore;
+                bool markersKept = CountFiles(Path.Combine(root, "raw-refs")) == markersBefore;
+                bool deleted = repository.Delete(read ?? created);
+                return new FailedRewriteOutcome(readsBack, valuesKept, markersKept, deleted, CountFiles(Path.Combine(root, "raw")), CountDirectories(Path.Combine(root, "raw-refs")));
+            })
+        .TheTest
+        .ShouldPass<FailedRewriteOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the first revision's name and count still read back", outcome.ReadsBack);
+            because.ItsTrue("the unchanged values are still stored", outcome.ValuesKept);
+            because.ItsTrue("their markers are still there", outcome.MarkersKept);
+            because.ItsTrue("the delete succeeds", outcome.Deleted);
+            because.ItsTrue($"and leaves no values ({outcome.RawLeft}) and no reference directories ({outcome.ReferenceDirectoriesLeft})", outcome.RawLeft == 0 && outcome.ReferenceDirectoriesLeft == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
     private static void FailedWriteShouldLeaveNothing(string root, string fault, Action<FaultingObjectDataStorageManager> arm)
     {
         CleanDirectory(root);
@@ -1436,6 +1539,10 @@ public class ObjectRepositoryShould : UnitTestMenuContainer
     private sealed record RetryOutcome(bool FirstDeleted, bool StillThere, bool SecondDeleted, int RawLeft, int ReferenceDirectoriesLeft);
 
     private sealed record RestoreOutcome(bool Deleted, int Before, int After);
+
+    private sealed record RacedUndoOutcome(int Expected, int Stored);
+
+    private sealed record FailedRewriteOutcome(bool ReadsBack, bool ValuesKept, bool MarkersKept, bool Deleted, int RawLeft, int ReferenceDirectoriesLeft);
 
     private sealed record FailedWriteOutcome(bool FaultFired, bool Deleted, int RawLeft, int ReferenceDirectoriesLeft);
 

@@ -98,27 +98,7 @@ public class ObjectDataDeleter : IObjectDataDeleter
         IRawStorage rawStorage = StorageManager.GetRawStorage();
         foreach (string hash in valueHashes)
         {
-            if (!references.Release(hash, objectStoragePath))
-            {
-                continue;
-            }
-
-            IRawData? value = null;
-            try
-            {
-                value = rawStorage.LoadHashHexString(hash);
-            }
-            catch (ArgumentException)
-            {
-                // Nothing stored under this hash ("slot not found"): there is nothing to delete or restore. Any other
-                // failure, such as a decryption error, propagates, so nothing is deleted that couldn't be restored.
-            }
-
-            rawStorage.DeleteHashHexString(hash);
-            if (value is not null && references.IsReferenced(hash))
-            {
-                rawStorage.Save(value);
-            }
+            RawValueRelease.Release(references, rawStorage, hash, objectStoragePath);
         }
     }
 

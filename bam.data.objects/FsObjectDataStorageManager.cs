@@ -204,7 +204,7 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
             ObjectDataKey = objectDataKey,
             Property = property,
         };
-        string? addedHash = null;
+        IRawData? addedValue = null;
         try
         {
             PropertyWriteStarted?.Invoke(this, new ObjectDataStorageEventArgs()
@@ -219,7 +219,7 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
             // them, and they stay until the object is deleted.
             IRawData rawData = property.ToRawData();
             GetRawReferences().Add(rawData.HashHexString, GetObjectStoragePath(objectDataKey));
-            addedHash = rawData.HashHexString;
+            addedValue = rawData;
             IRawStorage rawStorage = this.GetRawStorage();
             result.ValueStorageSlot = rawStorage.Save(rawData);
 
@@ -239,9 +239,9 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
                 ? ex.GetBaseException().Message
                 : ex.GetMessageAndStackTrace();
             result.Status = PropertyWriteResults.Failed;
-            if (addedHash is not null)
+            if (addedValue is not null)
             {
-                string? undoFailure = UndoFailedWrite(addedHash, GetObjectStoragePath(objectDataKey));
+                string? undoFailure = UndoFailedWrite(addedValue, GetObjectStoragePath(objectDataKey));
                 if (undoFailure is not null)
                 {
                     result.Message += $" (and undoing the write failed: {undoFailure})";
@@ -261,30 +261,27 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
     /// <summary>
     /// Undoes the marker a failed write added, and the value if nothing else refers to it (bam.data.objects#21 review).
     /// The marker stays when one of the object's stored pointers already names the value, as when an earlier revision
-    /// holds the same content or the pointer was saved before the failure. Whether anything else refers to the value
-    /// is decided the way a delete decides it: references are made complete first, so a value written before they were
-    /// tracked is never taken for unused.
+    /// holds the same content or the pointer was saved before the failure. Otherwise the value is released through
+    /// <see cref="RawValueRelease"/>, the same path a delete takes: references are made complete first, so a value
+    /// written before they were tracked is never taken for unused, and a value another object references meanwhile is
+    /// saved again.
     /// </summary>
-    /// <param name="hashHexString">The hash of the value the failed write was storing.</param>
+    /// <param name="value">The value the failed write was storing.</param>
     /// <param name="objectStoragePath">The object's storage directory.</param>
     /// <returns>Null when the undo finished or wasn't needed; otherwise why it didn't finish. What's left only keeps a
     /// value until the object is deleted.</returns>
-    protected virtual string? UndoFailedWrite(string hashHexString, string objectStoragePath)
+    protected virtual string? UndoFailedWrite(IRawData value, string objectStoragePath)
     {
         try
         {
-            if (ObjectPointers.GetHashes(objectStoragePath).Contains(hashHexString))
+            if (ObjectPointers.GetHashes(objectStoragePath).Contains(value.HashHexString))
             {
                 return null;
             }
 
             IRawReferences references = GetRawReferences();
             references.EnsureComplete();
-            if (references.Release(hashHexString, objectStoragePath))
-            {
-                GetRawStorage().DeleteHashHexString(hashHexString);
-            }
-
+            RawValueRelease.Release(references, GetRawStorage(), value.HashHexString, objectStoragePath, value);
             return null;
         }
         catch (Exception ex)
