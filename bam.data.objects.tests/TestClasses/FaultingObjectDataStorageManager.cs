@@ -20,6 +20,11 @@ public class FaultingObjectDataStorageManager : FsObjectDataStorageManager
     public int FailingDeletes { get; set; }
 
     /// <summary>
+    /// Gets or sets how many raw deletes go through before <see cref="FailingDeletes"/> starts counting.
+    /// </summary>
+    public int DeletesBeforeFailing { get; set; }
+
+    /// <summary>
     /// Gets or sets whether, right after a release reports a value unreferenced, the value reads as referenced again,
     /// as if another object had written it meanwhile.
     /// </summary>
@@ -77,6 +82,12 @@ public class FaultingObjectDataStorageManager : FsObjectDataStorageManager
 
         public bool DeleteHashHexString(string hashHexString)
         {
+            if (_owner.DeletesBeforeFailing > 0)
+            {
+                _owner.DeletesBeforeFailing--;
+                return _inner.DeleteHashHexString(hashHexString);
+            }
+
             if (_owner.FailingDeletes > 0)
             {
                 _owner.FailingDeletes--;

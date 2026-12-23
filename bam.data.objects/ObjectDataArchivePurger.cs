@@ -7,10 +7,18 @@ namespace Bam.Data.Objects;
 /// Default <see cref="IObjectDataArchivePurger"/>: reads each archived object of a type from its latest revision
 /// pointers, and for each match releases its raw values through <see cref="RawValueRelease"/> (the path a live delete
 /// takes), then removes its archive directory and prunes the empty directories above it (bam.data.objects#24).
-/// Values go before the directory, so a purge that fails part way still has the pointers a rerun needs.
+/// A purge mark goes into the directory before its first value is released. A later run purges a marked directory
+/// without reading it or asking the predicate, because a released value may be gone, so the object can no longer be
+/// read. Values go before the directory, and the mark goes after the pointers, so a purge that fails part way keeps
+/// what a rerun needs to finish.
 /// </summary>
 public class ObjectDataArchivePurger : IObjectDataArchivePurger
 {
+    /// <summary>
+    /// The name of the file that marks an archive directory as being purged.
+    /// </summary>
+    public const string PurgeMark = "purging";
+
     /// <summary>
     /// Initializes a new instance of the <see cref="ObjectDataArchivePurger"/> class.
     /// </summary>
@@ -43,18 +51,45 @@ public class ObjectDataArchivePurger : IObjectDataArchivePurger
         bool referencesComplete = false;
         foreach (string archivePath in Directory.GetDirectories(typeDirectory))
         {
-            try
+            string mark = Path.Combine(archivePath, PurgeMark);
+            bool marked = File.Exists(mark);
+            if (!marked)
             {
-                T archived = ReadArchived<T>(archivePath, rawStorage);
-                if (!match(archived))
+                // A child with no pointer for any property of T isn't an archived T: it may be the directory of a
+                // type whose namespace continues this type's full name.
+                if (!HoldsPointerOf<T>(archivePath))
                 {
                     continue;
                 }
 
+                T archived;
+                try
+                {
+                    archived = ReadArchived<T>(archivePath, rawStorage);
+                }
+                catch (Exception ex)
+                {
+                    result.AddUnreadable(archivePath, ex.GetBaseException().Message);
+                    continue;
+                }
+
+                if (!match(archived))
+                {
+                    continue;
+                }
+            }
+
+            try
+            {
                 if (!referencesComplete)
                 {
                     references.EnsureComplete();
                     referencesComplete = true;
+                }
+
+                if (!marked)
+                {
+                    File.WriteAllText(mark, string.Empty);
                 }
 
                 foreach (string hash in ObjectPointers.GetHashes(archivePath))
@@ -62,7 +97,7 @@ public class ObjectDataArchivePurger : IObjectDataArchivePurger
                     RawValueRelease.Release(references, rawStorage, hash, archivePath);
                 }
 
-                Directory.Delete(archivePath, true);
+                RemoveArchive(archivePath, mark);
                 EmptyDirectories.Prune(typeDirectory, ArchivePaths.GetObjectsDirectory(rootPath));
                 result.Purged++;
             }
@@ -73,6 +108,39 @@ public class ObjectDataArchivePurger : IObjectDataArchivePurger
         }
 
         return Task.FromResult<IObjectDataArchivePurgeResult>(result);
+    }
+
+    /// <summary>
+    /// Removes an archive directory whose values are released: the property directories first, then the purge mark,
+    /// then the directory. A failure part way leaves the mark while any pointer remains.
+    /// </summary>
+    private static void RemoveArchive(string archivePath, string mark)
+    {
+        foreach (string property in Directory.GetDirectories(archivePath))
+        {
+            Directory.Delete(property, true);
+        }
+
+        File.Delete(mark);
+        Directory.Delete(archivePath, true);
+    }
+
+    /// <summary>
+    /// Whether a directory holds a revision pointer for at least one property of <typeparamref name="T"/>.
+    /// </summary>
+    private static bool HoldsPointerOf<T>(string archivePath)
+    {
+        IDataTypeTranslator translator = Bam.Data.DataTypeTranslator.Default;
+        foreach (PropertyInfo propertyInfo in typeof(T).GetProperties())
+        {
+            if (propertyInfo.CanWrite && translator.EnumFromType(propertyInfo.PropertyType) != DataTypes.Default
+                && LatestPointer(Path.Combine(archivePath, propertyInfo.Name)) is not null)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
