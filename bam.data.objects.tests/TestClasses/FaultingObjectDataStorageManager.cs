@@ -109,6 +109,18 @@ public class FaultingObjectDataStorageManager : FsObjectDataStorageManager
 
         public IStorageSlot Save(IStorageSlot slot, IRawData rawData) => _inner.Save(slot, rawData);
 
+        public IStorageSlot Save(string relativePath, IRawData rawData) => _inner.Save(relativePath, rawData);
+
+        public IStorageSlot Save(byte[] data) => _inner.Save(data);
+
+        public IStorageSlot Save(IStorageSlot slot, byte[] data) => _inner.Save(slot, data);
+
+        public IStorageSlot Save(string relativePath, byte[] data) => _inner.Save(relativePath, data);
+
+        public IRawData LoadSlot(IStorageSlot slot) => _inner.LoadSlot(slot);
+
+        public IRawData Load(string relativePath) => _inner.Load(relativePath);
+
         public IStorageSlot Save(IRawData rawData)
         {
             if (_owner.FailingPointerSaves > 0)
