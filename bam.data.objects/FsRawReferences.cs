@@ -8,7 +8,8 @@ namespace Bam.Data.Objects;
 /// File-system <see cref="IRawReferences"/>: one empty marker file per referring object, at
 /// <c>{root}/raw-refs/{segmented hash}/{owner}</c>, where the owner is the SHA-256 of the object directory's path
 /// relative to the root. A <c>complete</c> file at <c>{root}/raw-refs</c> says every pointer in
-/// <c>{root}/objects</c> has its marker. A value's directories are removed once nothing refers to it, since their names
+/// <c>{root}/objects</c> and <c>{root}/archive/objects</c> has its marker. An archived object owns its markers under
+/// its archive path, so it keeps its values and a later object at the same key has markers of its own. A value's directories are removed once nothing refers to it, since their names
 /// spell its hash.
 /// </summary>
 public class FsRawReferences : IRawReferences
@@ -95,39 +96,46 @@ public class FsRawReferences : IRawReferences
             return;
         }
 
-        Rebuild();
+        List<string> skipped = new List<string>();
+        Rebuild(skipped);
         Directory.CreateDirectory(ReferencesPath);
-        File.WriteAllBytes(complete, Array.Empty<byte>());
+
+        // An operator reads this file to see which pointers named no value.
+        List<string> lines = new List<string> { $"references rebuilt {DateTime.UtcNow:O}; pointers that hold no hash: {skipped.Count}" };
+        lines.AddRange(skipped.Select(path => Path.GetRelativePath(RootPath, path)));
+        File.WriteAllLines(complete, lines);
     }
 
     /// <summary>
-    /// Records a reference for every pointer in the object store. Pointers sit at
-    /// <c>{root}/objects/{type path}/{key segments}/{property}/{revision}/dat</c> and hold the value's hash, so the
-    /// object directory is three levels above each pointer. Markers that already exist are left as they are.
+    /// Records a reference for every pointer in the object store, live and archived. Pointers sit at
+    /// <c>{root}/objects/{type path}/{key segments}/{property}/{revision}/dat</c> and
+    /// <c>{root}/archive/objects/{type path}/{key}/{property}/{revision}/dat</c>, so the object directory is three levels
+    /// above each pointer. A pointer that doesn't hold a hash names no value and is skipped. Markers that already exist
+    /// are left as they are.
     /// </summary>
-    public virtual void Rebuild()
+    /// <param name="skipped">Receives the path of each pointer that holds no hash.</param>
+    public virtual void Rebuild(ICollection<string>? skipped = null)
     {
-        string objects = Path.Combine(RootPath, "objects");
-        if (!Directory.Exists(objects))
+        foreach (string area in new[] { Path.Combine(RootPath, "objects"), Path.Combine(RootPath, "archive", "objects") })
         {
-            return;
-        }
-
-        foreach (string pointer in Directory.EnumerateFiles(objects, "dat", SearchOption.AllDirectories))
-        {
-            DirectoryInfo? revision = Directory.GetParent(pointer);
-            if (revision is null || !int.TryParse(revision.Name, out int _) || revision.Parent?.Parent is null)
+            if (!Directory.Exists(area))
             {
                 continue;
             }
 
-            string hash = File.ReadAllText(pointer).Trim();
-            if (hash.Length == 0)
+            foreach (string pointer in Directory.EnumerateFiles(area, "dat", SearchOption.AllDirectories))
             {
-                continue;
-            }
+                DirectoryInfo? revision = Directory.GetParent(pointer);
+                if (revision is null || !ObjectPointers.IsRevision(revision.FullName) || revision.Parent?.Parent is null)
+                {
+                    continue;
+                }
 
-            Add(hash, revision.Parent.Parent.FullName);
+                if (ObjectPointers.TryRead(pointer, out string hash, skipped))
+                {
+                    Add(hash, revision.Parent.Parent.FullName);
+                }
+            }
         }
     }
 
@@ -148,7 +156,7 @@ public class FsRawReferences : IRawReferences
     {
         Args.ThrowIfNullOrEmpty(hashHexString, nameof(hashHexString));
         List<string> parts = new List<string> { ReferencesPath };
-        foreach (string segment in SegmentedPath.Segments(hashHexString))
+        foreach (string segment in SegmentedPath.Segments(hashHexString.ToLowerInvariant()))
         {
             parts.Add(StoragePathGuard.EnsureSafeSegment(segment, nameof(hashHexString)));
         }

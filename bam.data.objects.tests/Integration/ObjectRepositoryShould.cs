@@ -652,6 +652,214 @@ public class ObjectRepositoryShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void DeleteTheValuesOfClearedAndUnsetProperties()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(DeleteTheValuesOfClearedAndUnsetProperties));
+        CleanDirectory(root);
+
+        When.A<ObjectDataRepository>("deletes values from what's stored: a cleared property, and an instance holding only the key (#21 review)",
+            () => ConfigureTestRegistry(root).Get<ObjectDataRepository>(),
+            repository =>
+            {
+                TestRepoData cleared = repository.Create(new TestRepoData { Name = "cleared-" + Guid.NewGuid().ToString("N"), Count = 11 });
+                cleared.Name = null!;
+                repository.Update(cleared);
+                bool clearedDeleted = repository.Delete(cleared);
+                int afterCleared = CountFiles(Path.Combine(root, "raw"));
+
+                TestRepoData full = repository.Create(new TestRepoData { Name = "keyonly-" + Guid.NewGuid().ToString("N"), Count = 12 });
+                bool keyOnlyDeleted = repository.Delete(new TestRepoData { Id = full.Id, Uuid = full.Uuid, Cuid = full.Cuid });
+                int afterKeyOnly = CountFiles(Path.Combine(root, "raw"));
+                return new StoredValuesOutcome(clearedDeleted, afterCleared, keyOnlyDeleted, afterKeyOnly, repository.Retrieve<TestRepoData>(full.Id) is null);
+            })
+        .TheTest
+        .ShouldPass<StoredValuesOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"a cleared property's old value goes with the object ({outcome.AfterCleared} raw files left)", outcome.ClearedDeleted && outcome.AfterCleared == 0);
+            because.ItsTrue($"an instance holding only the key deletes every stored value ({outcome.AfterKeyOnly} raw files left)", outcome.KeyOnlyDeleted && outcome.AfterKeyOnly == 0);
+            because.ItsTrue("and the object is gone", outcome.KeyOnlyGone);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void FinishAFailedDeleteOnRetry()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(FinishAFailedDeleteOnRetry));
+        CleanDirectory(root);
+        FaultingObjectDataStorageManager manager = null!;
+
+        When.A<ObjectDataRepository>("finishes a delete that failed part way when it's retried (#21 review)",
+            () =>
+            {
+                ServiceRegistry registry = ConfigureTestRegistry(root);
+                manager = new FaultingObjectDataStorageManager(registry.Get<IRootStorageHolder>(), registry.Get<IObjectDataFactory>());
+                registry.For<IObjectDataStorageManager>().UseSingleton(manager);
+                return registry.Get<ObjectDataRepository>();
+            },
+            repository =>
+            {
+                TestRepoData created = repository.Create(new TestRepoData { Name = "retry-" + Guid.NewGuid().ToString("N"), Count = 13 });
+                manager.FailingDeletes = 1;
+                bool first = repository.Delete(created);
+                bool stillThere = repository.Retrieve<TestRepoData>(created.Id) is not null;
+                bool second = repository.Delete(created);
+                return new RetryOutcome(first, stillThere, second, CountFiles(Path.Combine(root, "raw")), CountDirectories(Path.Combine(root, "raw-refs")));
+            })
+        .TheTest
+        .ShouldPass<RetryOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the first delete reports the failure", !outcome.FirstDeleted);
+            because.ItsTrue("the object's pointers are still there to retry from", outcome.StillThere);
+            because.ItsTrue("the retry succeeds", outcome.SecondDeleted);
+            because.ItsTrue($"and leaves no values ({outcome.RawLeft}) and no reference directories ({outcome.ReferenceDirectoriesLeft})", outcome.RawLeft == 0 && outcome.ReferenceDirectoriesLeft == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RestoreAValueAnotherObjectReferencedMeanwhile()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(RestoreAValueAnotherObjectReferencedMeanwhile));
+        CleanDirectory(root);
+        FaultingObjectDataStorageManager manager = null!;
+
+        When.A<ObjectDataRepository>("saves a value again when a reference appears between its release and its delete (#21 review)",
+            () =>
+            {
+                ServiceRegistry registry = ConfigureTestRegistry(root);
+                manager = new FaultingObjectDataStorageManager(registry.Get<IRootStorageHolder>(), registry.Get<IObjectDataFactory>());
+                registry.For<IObjectDataStorageManager>().UseSingleton(manager);
+                return registry.Get<ObjectDataRepository>();
+            },
+            repository =>
+            {
+                TestRepoData created = repository.Create(new TestRepoData { Name = "raced-" + Guid.NewGuid().ToString("N"), Count = 14 });
+                int before = CountFiles(Path.Combine(root, "raw"));
+                manager.ReferenceAfterRelease = true;
+                bool deleted = repository.Delete(created);
+                return new RestoreOutcome(deleted, before, CountFiles(Path.Combine(root, "raw")));
+            })
+        .TheTest
+        .ShouldPass<RestoreOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the delete succeeds", outcome.Deleted);
+            because.ItsTrue($"every value is back on disk ({outcome.Before} -> {outcome.After})", outcome.Before > 0 && outcome.After == outcome.Before);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepAnArchivedObjectsValues()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(KeepAnArchivedObjectsValues));
+        CleanDirectory(root);
+        ServiceRegistry registry = null!;
+
+        When.A<ObjectDataRepository>("keeps an archived object's values when objects sharing them are deleted (#21 review)",
+            () =>
+            {
+                registry = ConfigureTestRegistry(root);
+                return registry.Get<ObjectDataRepository>();
+            },
+            repository =>
+            {
+                string sharedName = "archived-" + Guid.NewGuid().ToString("N");
+                TestRepoData archived = repository.Create(new TestRepoData { Name = sharedName, Count = 15 });
+                TestRepoData live = repository.Create(new TestRepoData { Name = sharedName, Count = 15 });
+                IObjectDataArchiveResult archive = registry.Get<IObjectDataArchiver>().ArchiveAsync(archived).GetAwaiter().GetResult();
+
+                // A later object at the archived key, deleted, must not release the archive's markers.
+                TestRepoData successor = repository.Create(new TestRepoData { Uuid = archived.Uuid, Cuid = archived.Cuid, Name = sharedName, Count = 15 });
+                bool successorDeleted = repository.Delete(successor);
+                bool liveDeleted = repository.Delete(live);
+                bool readableAfterDeletes = ArchivedValuesReadable(registry, archive.ArchivePath);
+
+                // A store written before references were tracked: the rebuild finds the archive's pointers too.
+                TestRepoData another = repository.Create(new TestRepoData { Name = sharedName, Count = 15 });
+                Directory.Delete(Path.Combine(root, "raw-refs"), true);
+                bool anotherDeleted = repository.Delete(another);
+                return new ArchiveValuesOutcome(successorDeleted && liveDeleted && anotherDeleted, readableAfterDeletes, ArchivedValuesReadable(registry, archive.ArchivePath));
+            })
+        .TheTest
+        .ShouldPass<ArchiveValuesOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the deletes succeed", outcome.Deleted);
+            because.ItsTrue("the archived object's values still load after a successor at its key and a sharing object are deleted", outcome.ReadableAfterDeletes);
+            because.ItsTrue("and after a rebuild of the references", outcome.ReadableAfterRebuild);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void SkipAPointerThatHoldsNoHash()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(SkipAPointerThatHoldsNoHash));
+        CleanDirectory(root);
+        ServiceRegistry registry = null!;
+
+        When.A<ObjectDataRepository>("rebuilds and deletes past a pointer that holds no hash (#21 review)",
+            () =>
+            {
+                registry = ConfigureTestRegistry(root);
+                return registry.Get<ObjectDataRepository>();
+            },
+            repository =>
+            {
+                TestRepoData first = repository.Create(new TestRepoData { Name = "first-" + Guid.NewGuid().ToString("N"), Count = 16 });
+                TestRepoData second = repository.Create(new TestRepoData { Name = "second-" + Guid.NewGuid().ToString("N"), Count = 17 });
+                IObjectDataStorageManager storage = registry.Get<IObjectDataStorageManager>();
+                string secondPath = storage.GetObjectStoragePath(registry.Get<IObjectDataFactory>().GetObjectData(second).GetObjectKey());
+                string broken = Path.Combine(secondPath, "Name", "99", "dat");
+                Directory.CreateDirectory(Path.GetDirectoryName(broken)!);
+                File.WriteAllBytes(broken, new byte[64]);
+                Directory.Delete(Path.Combine(root, "raw-refs"), true);
+
+                bool firstDeleted = repository.Delete(first);
+                string report = File.ReadAllText(Path.Combine(root, "raw-refs", "complete"));
+                bool secondDeleted = repository.Delete(second);
+                return new BrokenPointerOutcome(firstDeleted, report.Contains("pointers that hold no hash: 1") && report.Contains(Path.Combine("Name", "99", "dat")), secondDeleted, CountFiles(Path.Combine(root, "raw")));
+            })
+        .TheTest
+        .ShouldPass<BrokenPointerOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the rebuild completes and the delete succeeds", outcome.FirstDeleted);
+            because.ItsTrue("the complete file names the pointer that held no hash", outcome.Reported);
+            because.ItsTrue($"the object with the broken pointer still deletes, leaving no values ({outcome.RawLeft})", outcome.SecondDeleted && outcome.RawLeft == 0);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private static bool ArchivedValuesReadable(ServiceRegistry registry, string archivePath)
+    {
+        IRawStorage raw = registry.Get<IObjectDataStorageManager>().GetRawStorage();
+        HashSet<string> hashes = ObjectPointers.GetHashes(archivePath);
+        if (hashes.Count == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            foreach (string hash in hashes)
+            {
+                raw.LoadHashHexString(hash);
+            }
+
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     private static RawValueOutcome DeleteTwoSharingObjects(ObjectDataRepository repository, string root, bool forgetReferences)
     {
         string sharedName = "shared-" + Guid.NewGuid().ToString("N");
@@ -1166,6 +1374,16 @@ public class ObjectRepositoryShould : UnitTestMenuContainer
         int RevisionsAfterClear, int RevisionsAfterSecondUpdate, string? FirstRevision, string OldName, int OldNameMatches, int OldNameScanMatches);
 
     private sealed record UnreadableClearOutcome(int Revisions, bool Retrieved, string? Name);
+
+    private sealed record StoredValuesOutcome(bool ClearedDeleted, int AfterCleared, bool KeyOnlyDeleted, int AfterKeyOnly, bool KeyOnlyGone);
+
+    private sealed record RetryOutcome(bool FirstDeleted, bool StillThere, bool SecondDeleted, int RawLeft, int ReferenceDirectoriesLeft);
+
+    private sealed record RestoreOutcome(bool Deleted, int Before, int After);
+
+    private sealed record ArchiveValuesOutcome(bool Deleted, bool ReadableAfterDeletes, bool ReadableAfterRebuild);
+
+    private sealed record BrokenPointerOutcome(bool FirstDeleted, bool Reported, bool SecondDeleted, int RawLeft);
 
     private sealed record RawValueOutcome(int BeforeDelete, bool FirstDeleted, int AfterFirst, bool SurvivorIntact, bool SecondDeleted, int AfterSecond, int ReferencesLeft, bool ReferencesComplete, int DirectoriesLeft);
 }

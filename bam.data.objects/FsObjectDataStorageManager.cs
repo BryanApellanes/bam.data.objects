@@ -66,12 +66,8 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
     /// <inheritdoc />
     public IPropertyStorageHolder GetPropertyStorageHolder(IPropertyDescriptor propertyDescriptor)
     {
-        List<string> parts = new List<string>();
         ITypeStorageHolder typeStorageHolder = GetObjectStorageHolder(propertyDescriptor.ObjectDataKey.TypeDescriptor);
-        parts.Add(typeStorageHolder.FullName!);
-        parts.AddRange(propertyDescriptor.ObjectDataKey.Key!.Split(2));
-        parts.Add(propertyDescriptor.PropertyName);
-        return new PropertyStorageHolder(Path.Combine(parts.ToArray()))
+        return new PropertyStorageHolder(Path.Combine(GetObjectStoragePath(propertyDescriptor.ObjectDataKey), propertyDescriptor.PropertyName))
         {
             PropertyName = propertyDescriptor.PropertyName,
             TypeStorageHolder = typeStorageHolder
@@ -91,7 +87,7 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
     }
 
     /// <inheritdoc />
-    public string GetObjectStoragePath(IObjectDataKey objectDataKey)
+    public virtual string GetObjectStoragePath(IObjectDataKey objectDataKey)
     {
         Args.ThrowIfNull(objectDataKey, nameof(objectDataKey));
         Args.ThrowIfNullOrEmpty(objectDataKey.Key, $"{nameof(objectDataKey)}.Key");
@@ -275,10 +271,7 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
             {
                 result.AddPropertyWriteResult(this.WriteProperty(cleared));
             }
-            ITypeStorageHolder typeHolder = GetObjectStorageHolder(objectDataKey.TypeDescriptor);
-            List<string> keyParts = new List<string> { typeHolder.FullName! };
-            keyParts.AddRange(objectDataKey.Key!.Split(2));
-            result.KeySlot = new FsStorageSlot(new DirectoryStorageHolder(Path.Combine(keyParts.ToArray())), "key");
+            result.KeySlot = new FsStorageSlot(new DirectoryStorageHolder(GetObjectStoragePath(objectDataKey)), "key");
         }
         catch (Exception ex)
         {

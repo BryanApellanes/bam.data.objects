@@ -42,11 +42,12 @@ public class ObjectDataDeleter : IObjectDataDeleter
 
             string objectStoragePath = StorageManager.GetObjectStoragePath(objectDataKey);
 
-            // Find every value the object's revisions point to before its pointers go, and make sure values written
-            // before references were tracked have theirs (bam.data.objects#20).
-            HashSet<string> valueHashes = GetValueHashes(data);
+            // Release the values first, from what's stored rather than the instance's properties, so cleared and unset
+            // properties count, and so a delete that fails part way still has its pointers and a retry finishes it
+            // (bam.data.objects#20, #21 review). Values written before references were tracked get theirs first.
             IRawReferences references = StorageManager.GetRawReferences();
             references.EnsureComplete();
+            ReleaseValues(references, ObjectPointers.GetHashes(objectStoragePath), objectStoragePath);
 
             // Delete the object's property storage directory
             if (Directory.Exists(objectStoragePath))
@@ -72,8 +73,6 @@ public class ObjectDataDeleter : IObjectDataDeleter
                 }
             }
 
-            ReleaseValues(references, valueHashes, objectStoragePath);
-
             return new ObjectDataDeleteResult { Success = true };
         }
         catch (Exception ex)
@@ -88,28 +87,11 @@ public class ObjectDataDeleter : IObjectDataDeleter
         }
     }
 
-    private HashSet<string> GetValueHashes(IObjectData data)
-    {
-        HashSet<string> hashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (IProperty property in data.Properties)
-        {
-            foreach (IPropertyStorageRevisionSlot slot in StorageManager.GetPropertyStorageVersionSlots(property.ToDescriptor()))
-            {
-                string? hash = StorageManager.GetObjectStorage(slot).LoadSlot(slot)?.ToString()?.Trim();
-                if (!string.IsNullOrEmpty(hash))
-                {
-                    hashes.Add(hash);
-                }
-            }
-        }
-
-        return hashes;
-    }
-
     /// <summary>
     /// Releases the deleted object's reference to each value and deletes the values nothing else refers to. A value
     /// is read before it's deleted; if another object recorded a reference in the meantime, the value is saved
-    /// again, so a concurrent write can't lose it.
+    /// again, so a concurrent write can't lose it. Between the delete and the save, a concurrent read of that other
+    /// object sees the property as unreadable, and a crash in that window loses the value.
     /// </summary>
     private void ReleaseValues(IRawReferences references, IEnumerable<string> valueHashes, string objectStoragePath)
     {
@@ -126,9 +108,10 @@ public class ObjectDataDeleter : IObjectDataDeleter
             {
                 value = rawStorage.LoadHashHexString(hash);
             }
-            catch (Exception)
+            catch (ArgumentException)
             {
-                // Nothing stored under this hash: there is nothing to delete or restore.
+                // Nothing stored under this hash ("slot not found"): there is nothing to delete or restore. Any other
+                // failure, such as a decryption error, propagates, so nothing is deleted that couldn't be restored.
             }
 
             rawStorage.DeleteHashHexString(hash);
