@@ -211,13 +211,16 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
                 PropertyWriteResult = result
             });
             
-            ISlottedStorage pointerSlottedStorage = this.GetObjectStorage(revisionSlot);
-            result.PointerStorageSlot = pointerSlottedStorage.Save(property.ToRawDataPointer());
-
+            // The reference marker comes first, then the value, then the pointer. At every step the store is safe: a
+            // crash or a backup taken part way can leave a marker or a value nothing points to, which only keeps a
+            // value, but never a pointer without its marker, which would let a delete remove a value still in use.
             IRawData rawData = property.ToRawData();
             GetRawReferences().Add(rawData.HashHexString, GetObjectStoragePath(objectDataKey));
             IRawStorage rawStorage = this.GetRawStorage();
             result.ValueStorageSlot = rawStorage.Save(rawData);
+
+            ISlottedStorage pointerSlottedStorage = this.GetObjectStorage(revisionSlot);
+            result.PointerStorageSlot = pointerSlottedStorage.Save(property.ToRawDataPointer());
             result.RawData = rawData;
             result.Status = PropertyWriteResults.Success;
             
