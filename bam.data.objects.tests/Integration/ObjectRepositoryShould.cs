@@ -20,6 +20,38 @@ public class ObjectRepositoryShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void ReadBackARecordWithAComputedProperty()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(ReadBackARecordWithAComputedProperty));
+        DateTime created = new DateTime(2026, 12, 24, 10, 0, 0, DateTimeKind.Utc);
+        // One handle per run: the root isn't cleaned, so a fixed handle would find earlier runs' rows (the #33 review).
+        string handle = "computed-" + Guid.NewGuid().ToString("N");
+        When.A<ObjectDataRepository>("creates a record with a get-only property, then retrieves, queries and lists it (bam.data.objects#32)",
+            () => ConfigureTestRegistry(root).Get<ObjectDataRepository>(),
+            (repository) =>
+            {
+                repository.AddType<ComputedRepoData>();
+                ComputedRepoData stored = repository.Create(new ComputedRepoData { Handle = handle, CreatedUtc = created });
+                ComputedRepoData? retrieved = repository.Retrieve<ComputedRepoData>(stored.Id);
+                List<ComputedRepoData> queried = repository.Query<ComputedRepoData>(new Dictionary<string, object> { { nameof(ComputedRepoData.Handle), handle } }).ToList();
+                List<ComputedRepoData> all = repository.RetrieveAll<ComputedRepoData>().ToList();
+                return new ComputedOutcome(retrieved, queried, all);
+            })
+        .TheTest
+        .ShouldPass<ComputedOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("it's retrieved by id", outcome.Retrieved is not null && outcome.Retrieved.Handle == handle);
+            because.ItsTrue($"found by a keyed query ({outcome.Queried.Count})", outcome.Queried.Count == 1 && outcome.Queried[0].CreatedUtc == created);
+            because.ItsTrue($"and listed ({outcome.All.Count})", outcome.All.Count(row => row.Handle == handle) == 1);
+            because.ItsTrue("with the computed value derived from what was read", outcome.Queried.Count == 1 && outcome.Queried[0].Later == created.AddDays(1));
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private sealed record ComputedOutcome(ComputedRepoData? Retrieved, List<ComputedRepoData> Queried, List<ComputedRepoData> All);
+
+    [UnitTest]
     public async Task Create()
     {
         string root = Path.Combine(Environment.CurrentDirectory, nameof(Create));

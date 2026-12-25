@@ -386,6 +386,9 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
         {
             DataTypes enumType = translator.EnumFromType(propertyInfo.PropertyType);
             if (enumType == DataTypes.Default) continue;
+            // A computed (get-only) property derives its value from the others; setting it throws, which used to drop
+            // the whole object from every read (bam.data.objects#32).
+            if (!propertyInfo.CanWrite || propertyInfo.GetIndexParameters().Length > 0) continue;
 
             IPropertyDescriptor descriptor = new PropertyDescriptor()
             {
