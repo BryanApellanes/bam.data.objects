@@ -156,6 +156,7 @@ public class ObjectDataArchivePurger : IObjectDataArchivePurger
     /// Builds an archived object from the latest revision of each of its properties. A property with no stored
     /// revision keeps its default value.
     /// </summary>
+    /// <exception cref="InvalidDataException">A property's latest pointer doesn't hold a hash.</exception>
     private T ReadArchived<T>(string archivePath, IRawStorage rawStorage) where T : class
     {
         Type type = typeof(T);
@@ -170,9 +171,17 @@ public class ObjectDataArchivePurger : IObjectDataArchivePurger
             }
 
             string? pointer = LatestPointer(Path.Combine(archivePath, propertyInfo.Name));
-            if (pointer is null || !ObjectPointers.TryRead(pointer, out string hash))
+            if (pointer is null)
             {
                 continue;
+            }
+
+            // A pointer that's there but doesn't hold a hash is damage, not an unset property: reading on with the
+            // default would let a damaged match key hide a row from the purge, or purge a row without retiring the
+            // value whose pointer is damaged (bam.data.objects#31). The caller reports the row unreadable and keeps it.
+            if (!ObjectPointers.TryRead(pointer, out string hash))
+            {
+                throw new InvalidDataException($"the {propertyInfo.Name} pointer at {pointer} doesn't hold a hash");
             }
 
             IPropertyDescriptor descriptor = new PropertyDescriptor

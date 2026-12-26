@@ -195,6 +195,82 @@ public class ObjectDataArchivePurgerShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void ReportARowWhoseMatchKeyPointerIsDamagedAndKeepIt()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(ReportARowWhoseMatchKeyPointerIsDamagedAndKeepIt));
+        CleanDirectory(root);
+        ServiceRegistry registry = null!;
+
+        When.A<ObjectDataRepository>("purges by Name when the archived row's Name pointer is empty (bam.data.objects#31)",
+            () =>
+            {
+                registry = ConfigureTestRegistry(root);
+                return registry.Get<ObjectDataRepository>();
+            },
+            repository =>
+            {
+                string name = "deleted-" + Guid.NewGuid().ToString("N");
+                TestRepoData row = repository.Create(new TestRepoData { Name = name, Count = 71 });
+                IObjectDataArchiveResult archive = registry.Get<IObjectDataArchiver>().ArchiveAsync(row).GetAwaiter().GetResult();
+                File.WriteAllText(Path.Combine(archive.ArchivePath, "Name", "1", "dat"), string.Empty);
+
+                IObjectDataArchivePurgeResult purge = registry.Get<IObjectDataArchivePurger>()
+                    .PurgeAsync<TestRepoData>(data => data.Name == name).GetAwaiter().GetResult();
+                return new DamagedPointerOutcome(purge.Success, purge.Purged, purge.Unreadable.Count,
+                    purge.Unreadable.Count == 1 && purge.Unreadable[0].Contains("Name", StringComparison.Ordinal),
+                    Directory.Exists(archive.ArchivePath));
+            })
+        .TheTest
+        .ShouldPass<DamagedPointerOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the row is reported unreadable, naming the property ({outcome.Unreadable} unreadable)", outcome.Unreadable == 1 && outcome.NamesProperty);
+            because.ItsTrue("nothing is purged and the archive is kept", outcome.Purged == 0 && outcome.ArchiveKept);
+            because.ItsTrue("so the purge doesn't report success, and the caller can't report the delete done", !outcome.Success);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ReportAMatchingRowWithAnotherDamagedPointerAndKeepIt()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(ReportAMatchingRowWithAnotherDamagedPointerAndKeepIt));
+        CleanDirectory(root);
+        ServiceRegistry registry = null!;
+
+        When.A<ObjectDataRepository>("purges a row that matches by Name when its Count pointer isn't a hash (bam.data.objects#31)",
+            () =>
+            {
+                registry = ConfigureTestRegistry(root);
+                return registry.Get<ObjectDataRepository>();
+            },
+            repository =>
+            {
+                string name = "matching-" + Guid.NewGuid().ToString("N");
+                TestRepoData row = repository.Create(new TestRepoData { Name = name, Count = 73 });
+                IObjectDataArchiveResult archive = registry.Get<IObjectDataArchiver>().ArchiveAsync(row).GetAwaiter().GetResult();
+                File.WriteAllText(Path.Combine(archive.ArchivePath, "Count", "1", "dat"), "not a hash");
+
+                IObjectDataArchivePurgeResult purge = registry.Get<IObjectDataArchivePurger>()
+                    .PurgeAsync<TestRepoData>(data => data.Name == name).GetAwaiter().GetResult();
+                return new DamagedPointerOutcome(purge.Success, purge.Purged, purge.Unreadable.Count,
+                    purge.Unreadable.Count == 1 && purge.Unreadable[0].Contains("Count", StringComparison.Ordinal),
+                    Directory.Exists(archive.ArchivePath));
+            })
+        .TheTest
+        .ShouldPass<DamagedPointerOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the row is reported unreadable, naming the property ({outcome.Unreadable} unreadable)", outcome.Unreadable == 1 && outcome.NamesProperty);
+            because.ItsTrue("it isn't purged with the damaged value left unretired: the archive is kept", outcome.Purged == 0 && outcome.ArchiveKept);
+            because.ItsTrue("so the purge doesn't report success", !outcome.Success);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private sealed record DamagedPointerOutcome(bool Success, int Purged, int Unreadable, bool NamesProperty, bool ArchiveKept);
+
+    [UnitTest]
     public void LeaveDirectoriesItCanNotReadOrThatHoldNoArchivedObject()
     {
         string root = Path.Combine(Environment.CurrentDirectory, nameof(LeaveDirectoriesItCanNotReadOrThatHoldNoArchivedObject));
