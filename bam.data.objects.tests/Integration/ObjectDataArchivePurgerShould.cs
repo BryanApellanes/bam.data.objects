@@ -268,6 +268,49 @@ public class ObjectDataArchivePurgerShould : UnitTestMenuContainer
         .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void ReportAMatchingRowWithADamagedOlderRevisionAndKeepIt()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(ReportAMatchingRowWithADamagedOlderRevisionAndKeepIt));
+        CleanDirectory(root);
+        ServiceRegistry registry = null!;
+
+        When.A<ObjectDataRepository>("purges by the current Name when the row's first Name revision pointer is empty (bam.data.objects#36 review)",
+            () =>
+            {
+                registry = ConfigureTestRegistry(root);
+                return registry.Get<ObjectDataRepository>();
+            },
+            repository =>
+            {
+                string name = "renamed-" + Guid.NewGuid().ToString("N");
+                TestRepoData row = repository.Create(new TestRepoData { Name = "first-" + Guid.NewGuid().ToString("N"), Count = 79 });
+                row.Name = name;
+                repository.Update(row);
+                IObjectDataArchiveResult archive = registry.Get<IObjectDataArchiver>().ArchiveAsync(row).GetAwaiter().GetResult();
+                bool twoRevisions = File.Exists(Path.Combine(archive.ArchivePath, "Name", "2", "dat"));
+                File.WriteAllText(Path.Combine(archive.ArchivePath, "Name", "1", "dat"), string.Empty);
+
+                IObjectDataArchivePurgeResult purge = registry.Get<IObjectDataArchivePurger>()
+                    .PurgeAsync<TestRepoData>(data => data.Name == name).GetAwaiter().GetResult();
+                return new OlderRevisionOutcome(twoRevisions, purge.Success, purge.Purged, purge.Unreadable.Count,
+                    purge.Unreadable.Count == 1 && purge.Unreadable[0].Contains(Path.Combine("Name", "1", "dat"), StringComparison.Ordinal),
+                    Directory.Exists(archive.ArchivePath) && !File.Exists(Path.Combine(archive.ArchivePath, ".purging")));
+            })
+        .TheTest
+        .ShouldPass<OlderRevisionOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the archived row has two Name revisions", outcome.TwoRevisions);
+            because.ItsTrue($"the row is reported unreadable, naming the damaged pointer ({outcome.Unreadable} unreadable)", outcome.Unreadable == 1 && outcome.NamesPointer);
+            because.ItsTrue("nothing is purged and the archive is kept, unmarked", outcome.Purged == 0 && outcome.ArchiveKeptUnmarked);
+            because.ItsTrue("so the purge doesn't report success", !outcome.Success);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    private sealed record OlderRevisionOutcome(bool TwoRevisions, bool Success, int Purged, int Unreadable, bool NamesPointer, bool ArchiveKeptUnmarked);
+
     private sealed record DamagedPointerOutcome(bool Success, int Purged, int Unreadable, bool NamesProperty, bool ArchiveKept);
 
     [UnitTest]

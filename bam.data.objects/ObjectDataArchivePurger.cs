@@ -80,6 +80,18 @@ public class ObjectDataArchivePurger : IObjectDataArchivePurger
                     {
                         continue;
                     }
+
+                    // ReadArchived checks only each property's latest revision. An older revision's pointer that isn't
+                    // a hash would be dropped by the release below, leaving its value in raw storage while the archive
+                    // that could find it is removed (bam.data.objects#31). Checked after the match, so damage in
+                    // another row doesn't fail every purge.
+                    List<string> damaged = new List<string>();
+                    ObjectPointers.GetHashes(archivePath, damaged);
+                    if (damaged.Count > 0)
+                    {
+                        result.AddUnreadable(archivePath, $"pointers that don't hold a hash: {string.Join(", ", damaged.Select(pointer => Path.GetRelativePath(archivePath, pointer)))}");
+                        continue;
+                    }
                 }
                 catch (Exception ex)
                 {
