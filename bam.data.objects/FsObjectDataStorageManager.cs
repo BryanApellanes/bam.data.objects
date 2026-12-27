@@ -221,7 +221,7 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
             GetRawReferences().Add(rawData.HashHexString, GetObjectStoragePath(objectDataKey));
             addedValue = rawData;
             IRawStorage rawStorage = this.GetRawStorage();
-            result.ValueStorageSlot = rawStorage.Save(rawData);
+            result.ValueStorageSlot = GetStoredValueSlot(rawStorage, rawData) ?? rawStorage.Save(rawData);
 
             ISlottedStorage pointerSlottedStorage = this.GetObjectStorage(revisionSlot);
             result.PointerStorageSlot = pointerSlottedStorage.Save(property.ToRawDataPointer());
@@ -256,6 +256,45 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Returns the slot already holding <paramref name="value"/>, or null when it has to be saved. Values are
+    /// content-addressed and shared by every object holding the same content, so rewriting one in place on every write
+    /// raced concurrent readers and writers of other objects: a reader could be refused by a sharing lock or see a
+    /// truncated file, and a writer could fail (bam.data.objects#40 review). A stored value is reused only when it
+    /// loads and hashes to the same content, so a damaged one is still written over.
+    /// </summary>
+    /// <param name="rawStorage">The raw value storage.</param>
+    /// <param name="value">The value about to be written.</param>
+    /// <returns>The existing slot, or null to save the value.</returns>
+    protected virtual IStorageSlot? GetStoredValueSlot(IRawStorage rawStorage, IRawData value)
+    {
+        if (rawStorage is not FsSlottedStorage fsStorage)
+        {
+            return null;
+        }
+
+        try
+        {
+            IStorageSlot slot = fsStorage.GetHashHexStringStorageSlot(value.HashHexString);
+            if (!File.Exists(slot.FullName))
+            {
+                return null;
+            }
+
+            IRawData stored = fsStorage.LoadHashHexString(value.HashHexString);
+            if (stored?.Value is { Length: > 0 } && string.Equals(stored.HashHexString, value.HashHexString, StringComparison.OrdinalIgnoreCase))
+            {
+                return slot;
+            }
+        }
+        catch (Exception)
+        {
+            // Unreadable right now: save it, which repairs a damaged value.
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -320,6 +359,17 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
                 result.AddPropertyWriteResult(this.WriteProperty(cleared));
             }
             result.KeySlot = new FsStorageSlot(new DirectoryStorageHolder(GetObjectStoragePath(objectDataKey)), "key");
+
+            // An object write fails if any of its property writes fail (bam.data.objects#11): a partial write must
+            // not be reported as a successful one.
+            List<IPropertyWriteResult> failed = result.PropertyWriteResults.Values
+                .Where(propertyWriteResult => propertyWriteResult.Status == PropertyWriteResults.Failed)
+                .ToList();
+            if (failed.Count > 0)
+            {
+                result.Success = false;
+                result.Message = string.Join("; ", failed.Select(propertyWriteResult => $"{propertyWriteResult.Property?.PropertyName}: {propertyWriteResult.Message}"));
+            }
         }
         catch (Exception ex)
         {
@@ -380,16 +430,9 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
         Type type = objectDataKey.TypeDescriptor.Type;
         object data = type.Construct();
         IObjectData objectData = this.ObjectDataFactory.GetObjectData(data);
-        IDataTypeTranslator translator = Bam.Data.DataTypeTranslator.Default;
 
-        foreach (PropertyInfo propertyInfo in type.GetProperties())
+        foreach (PropertyInfo propertyInfo in GetReadableProperties(type))
         {
-            DataTypes enumType = translator.EnumFromType(propertyInfo.PropertyType);
-            if (enumType == DataTypes.Default) continue;
-            // A computed (get-only) property derives its value from the others; setting it throws, which used to drop
-            // the whole object from every read (bam.data.objects#32).
-            if (!propertyInfo.CanWrite || propertyInfo.GetIndexParameters().Length > 0) continue;
-
             IPropertyDescriptor descriptor = new PropertyDescriptor()
             {
                 ObjectDataKey = objectDataKey,
@@ -407,6 +450,145 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
         }
 
         return objectData;
+    }
+
+    /// <inheritdoc />
+    public IObjectData ReadObjectStrict(IObjectDataKey objectDataKey)
+    {
+        Args.ThrowIfNull(objectDataKey, nameof(objectDataKey));
+        Type type = objectDataKey.TypeDescriptor.Type;
+        object data = type.Construct();
+        IObjectData objectData = this.ObjectDataFactory.GetObjectData(data);
+
+        foreach (PropertyInfo propertyInfo in GetReadableProperties(type))
+        {
+            IPropertyDescriptor descriptor = new PropertyDescriptor()
+            {
+                ObjectDataKey = objectDataKey,
+                PropertyName = propertyInfo.Name,
+                PropertyType = propertyInfo.PropertyType
+            };
+
+            int latestRevision;
+            try
+            {
+                latestRevision = GetLatestRevisionNumber(descriptor);
+            }
+            catch (Exception ex)
+            {
+                throw new UnreadableObjectDataException(objectDataKey, propertyInfo.Name, "its revisions can't be listed.", ex);
+            }
+
+            if (latestRevision == 0) continue;
+
+            object? value = ReadPropertyValueStrict(objectData, descriptor, GetPropertyStorageRevisionSlot(descriptor, latestRevision));
+            try
+            {
+                propertyInfo.SetValue(data, value);
+            }
+            catch (Exception ex)
+            {
+                throw new UnreadableObjectDataException(objectDataKey, propertyInfo.Name, "its value doesn't fit the property.", ex);
+            }
+        }
+
+        return objectData;
+    }
+
+    /// <summary>
+    /// The properties a read sets: those of a stored data type that can be written. A computed (get-only) property
+    /// derives its value from the others; setting it throws, which used to drop the whole object from every read
+    /// (bam.data.objects#32).
+    /// </summary>
+    private static IEnumerable<PropertyInfo> GetReadableProperties(Type type)
+    {
+        IDataTypeTranslator translator = Bam.Data.DataTypeTranslator.Default;
+        foreach (PropertyInfo propertyInfo in type.GetProperties())
+        {
+            if (translator.EnumFromType(propertyInfo.PropertyType) == DataTypes.Default) continue;
+            if (!propertyInfo.CanWrite || propertyInfo.GetIndexParameters().Length > 0) continue;
+            yield return propertyInfo;
+        }
+    }
+
+    /// <summary>
+    /// Reads a property revision's value strictly, raising the same read events as the lenient read: a refusal raises
+    /// <see cref="PropertyReadException"/> before it's thrown.
+    /// </summary>
+    private object? ReadPropertyValueStrict(IObjectData parent, IPropertyDescriptor propertyDescriptor, IPropertyStorageRevisionSlot revisionSlot)
+    {
+        PropertyReadStarted?.Invoke(this,
+            new ObjectDataStorageEventArgs() { PropertyDescriptor = propertyDescriptor, ReadingFrom = revisionSlot });
+        try
+        {
+            object? value = ReadPropertyValueStrictCore(parent, propertyDescriptor, revisionSlot);
+            PropertyReadComplete?.Invoke(this,
+                new ObjectDataStorageEventArgs() { PropertyDescriptor = propertyDescriptor, ReadingFrom = revisionSlot });
+            return value;
+        }
+        catch (UnreadableObjectDataException ex)
+        {
+            PropertyReadException?.Invoke(this,
+                new ObjectDataStorageEventArgs() { PropertyDescriptor = propertyDescriptor, ReadingFrom = revisionSlot, Exception = ex });
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Reads a property revision's value, throwing <see cref="UnreadableObjectDataException"/> instead of returning
+    /// null when it can't be read (bam.data.objects#39). The pointer must hold a value hash, the value must load, must
+    /// not be empty (every value written is at least a JSON literal, so a null property is stored as <c>null</c>), and
+    /// must hash to what its pointer names.
+    /// </summary>
+    private object? ReadPropertyValueStrictCore(IObjectData parent, IPropertyDescriptor propertyDescriptor, IPropertyStorageRevisionSlot revisionSlot)
+    {
+        IObjectDataKey objectDataKey = propertyDescriptor.ObjectDataKey;
+        string propertyName = propertyDescriptor.PropertyName;
+
+        string pointer;
+        try
+        {
+            IRawData pointerData = this.GetObjectStorage(revisionSlot).LoadSlot(revisionSlot);
+            pointer = (pointerData?.ToString() ?? string.Empty).Trim().ToLowerInvariant();
+        }
+        catch (Exception ex)
+        {
+            throw new UnreadableObjectDataException(objectDataKey, propertyName, "its pointer can't be loaded.", ex);
+        }
+
+        if (!ObjectPointers.IsHash(pointer))
+        {
+            throw new UnreadableObjectDataException(objectDataKey, propertyName, "its pointer doesn't name a stored value.");
+        }
+
+        IRawData rawData;
+        try
+        {
+            rawData = this.GetRawStorage().LoadHashHexString(pointer);
+        }
+        catch (Exception ex)
+        {
+            throw new UnreadableObjectDataException(objectDataKey, propertyName, "its value can't be loaded.", ex);
+        }
+
+        if (rawData?.Value == null || rawData.Value.Length == 0)
+        {
+            throw new UnreadableObjectDataException(objectDataKey, propertyName, "it has a stored revision but its value is empty.");
+        }
+
+        if (!string.Equals(rawData.HashHexString, pointer, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new UnreadableObjectDataException(objectDataKey, propertyName, "its value doesn't match its pointer.");
+        }
+
+        try
+        {
+            return this.ObjectDataFactory.PropertyFromRawData(parent, propertyDescriptor, rawData).Decode();
+        }
+        catch (Exception ex)
+        {
+            throw new UnreadableObjectDataException(objectDataKey, propertyName, "its value can't be decoded.", ex);
+        }
     }
 
     /// <inheritdoc />
