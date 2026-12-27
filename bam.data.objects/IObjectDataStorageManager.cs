@@ -190,7 +190,8 @@ public interface IObjectDataStorageManager
     /// Writes all properties of the specified object data to storage.
     /// </summary>
     /// <param name="data">The object data to write.</param>
-    /// <returns>The result of the write operation, including per-property results.</returns>
+    /// <returns>The result of the write operation, including per-property results. It reports failure when any
+    /// property write fails (bam.data.objects#11).</returns>
     IObjectDataWriteResult WriteObject(IObjectData data);
 
     /// <summary>
@@ -199,4 +200,16 @@ public interface IObjectDataStorageManager
     /// <param name="objectDataKey">The key identifying the object to read.</param>
     /// <returns>The reconstructed object data.</returns>
     IObjectData ReadObject(IObjectDataKey objectDataKey);
+
+    /// <summary>
+    /// Reads an object from storage by its key, refusing rather than guessing when any stored property can't be read
+    /// (bam.data.objects#39). Where <see cref="ReadObject"/> leaves an unreadable property null or fails the whole
+    /// read quietly, this throws <see cref="UnreadableObjectDataException"/>: for a pointer or value that can't be
+    /// loaded, a pointer that names no value, a value that doesn't match its pointer or can't be decoded, and a
+    /// property that has a stored revision but reads back empty. A property with no stored revision is left unset.
+    /// </summary>
+    /// <param name="objectDataKey">The key identifying the object to read.</param>
+    /// <returns>The reconstructed object data.</returns>
+    /// <exception cref="UnreadableObjectDataException">A stored property can't be read.</exception>
+    IObjectData ReadObjectStrict(IObjectDataKey objectDataKey);
 }

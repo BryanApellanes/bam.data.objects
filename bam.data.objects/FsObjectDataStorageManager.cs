@@ -320,6 +320,17 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
                 result.AddPropertyWriteResult(this.WriteProperty(cleared));
             }
             result.KeySlot = new FsStorageSlot(new DirectoryStorageHolder(GetObjectStoragePath(objectDataKey)), "key");
+
+            // An object write fails if any of its property writes fail (bam.data.objects#11): a partial write must
+            // not be reported as a successful one.
+            List<IPropertyWriteResult> failed = result.PropertyWriteResults.Values
+                .Where(propertyWriteResult => propertyWriteResult.Status == PropertyWriteResults.Failed)
+                .ToList();
+            if (failed.Count > 0)
+            {
+                result.Success = false;
+                result.Message = string.Join("; ", failed.Select(propertyWriteResult => $"{propertyWriteResult.Property?.PropertyName}: {propertyWriteResult.Message}"));
+            }
         }
         catch (Exception ex)
         {
@@ -407,6 +418,110 @@ public class FsObjectDataStorageManager : IObjectDataStorageManager
         }
 
         return objectData;
+    }
+
+    /// <inheritdoc />
+    public IObjectData ReadObjectStrict(IObjectDataKey objectDataKey)
+    {
+        Args.ThrowIfNull(objectDataKey, nameof(objectDataKey));
+        Type type = objectDataKey.TypeDescriptor.Type;
+        object data = type.Construct();
+        IObjectData objectData = this.ObjectDataFactory.GetObjectData(data);
+        IDataTypeTranslator translator = Bam.Data.DataTypeTranslator.Default;
+
+        foreach (PropertyInfo propertyInfo in type.GetProperties())
+        {
+            if (translator.EnumFromType(propertyInfo.PropertyType) == DataTypes.Default) continue;
+            if (!propertyInfo.CanWrite || propertyInfo.GetIndexParameters().Length > 0) continue;
+
+            IPropertyDescriptor descriptor = new PropertyDescriptor()
+            {
+                ObjectDataKey = objectDataKey,
+                PropertyName = propertyInfo.Name,
+                PropertyType = propertyInfo.PropertyType
+            };
+
+            int latestRevision;
+            try
+            {
+                latestRevision = GetLatestRevisionNumber(descriptor);
+            }
+            catch (Exception ex)
+            {
+                throw new UnreadableObjectDataException(objectDataKey, propertyInfo.Name, "its revisions can't be listed.", ex);
+            }
+
+            if (latestRevision == 0) continue;
+
+            object? value = ReadPropertyValueStrict(objectData, descriptor, GetPropertyStorageRevisionSlot(descriptor, latestRevision));
+            try
+            {
+                propertyInfo.SetValue(data, value);
+            }
+            catch (Exception ex)
+            {
+                throw new UnreadableObjectDataException(objectDataKey, propertyInfo.Name, "its value doesn't fit the property.", ex);
+            }
+        }
+
+        return objectData;
+    }
+
+    /// <summary>
+    /// Reads a property revision's value, throwing <see cref="UnreadableObjectDataException"/> instead of returning
+    /// null when it can't be read (bam.data.objects#39). The pointer must hold a value hash, the value must load, must
+    /// not be empty (every value written is at least a JSON literal, so a null property is stored as <c>null</c>), and
+    /// must hash to what its pointer names.
+    /// </summary>
+    private object? ReadPropertyValueStrict(IObjectData parent, IPropertyDescriptor propertyDescriptor, IPropertyStorageRevisionSlot revisionSlot)
+    {
+        IObjectDataKey objectDataKey = propertyDescriptor.ObjectDataKey;
+        string propertyName = propertyDescriptor.PropertyName;
+
+        string pointer;
+        try
+        {
+            IRawData pointerData = this.GetObjectStorage(revisionSlot).LoadSlot(revisionSlot);
+            pointer = (pointerData?.ToString() ?? string.Empty).Trim().ToLowerInvariant();
+        }
+        catch (Exception ex)
+        {
+            throw new UnreadableObjectDataException(objectDataKey, propertyName, "its pointer can't be loaded.", ex);
+        }
+
+        if (!ObjectPointers.IsHash(pointer))
+        {
+            throw new UnreadableObjectDataException(objectDataKey, propertyName, "its pointer doesn't name a stored value.");
+        }
+
+        IRawData rawData;
+        try
+        {
+            rawData = this.GetRawStorage().LoadHashHexString(pointer);
+        }
+        catch (Exception ex)
+        {
+            throw new UnreadableObjectDataException(objectDataKey, propertyName, "its value can't be loaded.", ex);
+        }
+
+        if (rawData?.Value == null || rawData.Value.Length == 0)
+        {
+            throw new UnreadableObjectDataException(objectDataKey, propertyName, "it has a stored revision but its value is empty.");
+        }
+
+        if (!string.Equals(rawData.HashHexString, pointer, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new UnreadableObjectDataException(objectDataKey, propertyName, "its value doesn't match its pointer.");
+        }
+
+        try
+        {
+            return this.ObjectDataFactory.PropertyFromRawData(parent, propertyDescriptor, rawData).Decode();
+        }
+        catch (Exception ex)
+        {
+            throw new UnreadableObjectDataException(objectDataKey, propertyName, "its value can't be decoded.", ex);
+        }
     }
 
     /// <inheritdoc />

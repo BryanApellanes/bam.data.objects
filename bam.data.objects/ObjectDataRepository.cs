@@ -44,7 +44,15 @@ public class ObjectDataRepository : AsyncRepository
     protected IObjectDataSearchIndexer SearchIndexer { get; }
     protected ICompositeKeyCalculator CompositeKeyCalculator { get; }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Stores a new object and returns it with its key set.  Throws <see cref="ObjectDataWriteException"/> when the
+    /// write fails, in whole or for any one property (bam.data.objects#11): a partial write is never reported as
+    /// success, and the object isn't added to the id index, so it doesn't show up in reads.
+    /// </summary>
+    /// <param name="toCreate">The object to store.</param>
+    /// <returns>The stored object.</returns>
+    /// <typeparam name="T">The object type.</typeparam>
+    /// <exception cref="ObjectDataWriteException">The write didn't complete.</exception>
     public override T Create<T>(T toCreate)
     {
         IObjectData objectData = Factory.GetObjectData(toCreate);
@@ -56,13 +64,13 @@ public class ObjectDataRepository : AsyncRepository
         // Search-index before write: a crash between the two leaves a stale entry readers
         // verify-filter (harmless), instead of a stored row invisible to indexed queries.
         SearchIndexer.IndexAsync(objectData).GetAwaiter().GetResult();
-        Writer.WriteAsync(objectData).GetAwaiter().GetResult();
+        WriteOrThrow(objectData);
         Indexer.IndexAsync(objectData).GetAwaiter().GetResult();
 
         return toCreate;
     }
 
-    /// <inheritdoc />
+    /// <inheritdoc cref="Create{T}(T)"/>
     public override object Create(object toCreate)
     {
         IObjectData objectData = Factory.GetObjectData(toCreate);
@@ -74,7 +82,7 @@ public class ObjectDataRepository : AsyncRepository
         // Search-index before write: a crash between the two leaves a stale entry readers
         // verify-filter (harmless), instead of a stored row invisible to indexed queries.
         SearchIndexer.IndexAsync(objectData).GetAwaiter().GetResult();
-        Writer.WriteAsync(objectData).GetAwaiter().GetResult();
+        WriteOrThrow(objectData);
         Indexer.IndexAsync(objectData).GetAwaiter().GetResult();
 
         return toCreate;
@@ -171,9 +179,15 @@ public class ObjectDataRepository : AsyncRepository
     /// now, nulls included: a property that is null on <paramref name="toUpdate"/> is cleared, not
     /// left at its stored value (bam.data.objects#9).  Read the object, change it, then update it;
     /// don't pass a sparse object expecting its null properties to be ignored.
+    /// <para>
+    /// Throws <see cref="ObjectDataWriteException"/> when the write fails, in whole or for any one property
+    /// (bam.data.objects#11).  Properties written before the failure keep their new revision, so the stored object can
+    /// mix new and old values; updating again with the same state completes it.
+    /// </para>
     /// </summary>
     /// <param name="toUpdate">The object, carrying its full current state.</param>
     /// <returns>The updated object.</returns>
+    /// <exception cref="ObjectDataWriteException">The write didn't complete.</exception>
     /// <typeparam name="T">The object type.</typeparam>
     public override T Update<T>(T toUpdate)
     {
@@ -184,7 +198,7 @@ public class ObjectDataRepository : AsyncRepository
         PropertyInfo keyProp = GetKeyProperty(typeof(T));
         keyProp?.SetValue(toUpdate, id);
 
-        Writer.WriteAsync(objectData).GetAwaiter().GetResult();
+        WriteOrThrow(objectData);
         Indexer.IndexAsync(objectData).GetAwaiter().GetResult();
         SearchIndexer.ReindexAsync(previous, objectData).GetAwaiter().GetResult();
 
@@ -196,9 +210,15 @@ public class ObjectDataRepository : AsyncRepository
     /// now, nulls included: a property that is null on <paramref name="toUpdate"/> is cleared, not
     /// left at its stored value (bam.data.objects#9).  Read the object, change it, then update it;
     /// don't pass a sparse object expecting its null properties to be ignored.
+    /// <para>
+    /// Throws <see cref="ObjectDataWriteException"/> when the write fails, in whole or for any one property
+    /// (bam.data.objects#11).  Properties written before the failure keep their new revision, so the stored object can
+    /// mix new and old values; updating again with the same state completes it.
+    /// </para>
     /// </summary>
     /// <param name="toUpdate">The object, carrying its full current state.</param>
     /// <returns>The updated object.</returns>
+    /// <exception cref="ObjectDataWriteException">The write didn't complete.</exception>
     public override object Update(object toUpdate)
     {
         IObjectData objectData = Factory.GetObjectData(toUpdate);
@@ -208,11 +228,121 @@ public class ObjectDataRepository : AsyncRepository
         PropertyInfo keyProp = GetKeyProperty(toUpdate.GetType());
         keyProp?.SetValue(toUpdate, id);
 
-        Writer.WriteAsync(objectData).GetAwaiter().GetResult();
+        WriteOrThrow(objectData);
         Indexer.IndexAsync(objectData).GetAwaiter().GetResult();
         SearchIndexer.ReindexAsync(previous, objectData).GetAwaiter().GetResult();
 
         return toUpdate;
+    }
+
+    /// <summary>
+    /// Writes the object, throwing <see cref="ObjectDataWriteException"/> unless the write completed: the writer
+    /// reported success and no property write failed (bam.data.objects#11).
+    /// </summary>
+    private void WriteOrThrow(IObjectData objectData)
+    {
+        IObjectDataWriteResult? result = Writer.WriteAsync(objectData).GetAwaiter().GetResult();
+        ObjectDataWriteException.ThrowIfIncomplete(objectData.TypeDescriptor?.Type ?? objectData.Data?.GetType() ?? typeof(object), result);
+    }
+
+    /// <summary>
+    /// Retrieves the object with the specified id, throwing rather than returning null when it is indexed but can't be
+    /// read in full (bam.data.objects#39).  Returns null only when no object has the id.
+    /// </summary>
+    /// <param name="id">The object's id.</param>
+    /// <returns>The object, or null when none has the id.</returns>
+    /// <typeparam name="T">The object type.</typeparam>
+    /// <exception cref="UnreadableObjectDataException">The object is stored but a stored property can't be read.</exception>
+    public T? RetrieveStrict<T>(ulong id) where T : class, new()
+    {
+        IObjectDataKey? key = Indexer.LookupAsync(typeof(T), id).GetAwaiter().GetResult();
+        return key == null ? null : ReadStrict<T>(key);
+    }
+
+    /// <summary>
+    /// Retrieves the object with the specified uuid, throwing rather than returning null when it is indexed but can't
+    /// be read in full (bam.data.objects#39).  Returns null only when no object has the uuid.
+    /// </summary>
+    /// <param name="uuid">The object's uuid.</param>
+    /// <returns>The object, or null when none has the uuid.</returns>
+    /// <typeparam name="T">The object type.</typeparam>
+    /// <exception cref="UnreadableObjectDataException">The object is stored but a stored property can't be read.</exception>
+    public T? RetrieveStrict<T>(string uuid) where T : class, new()
+    {
+        IObjectDataKey? key = Indexer.LookupByUuidAsync(typeof(T), uuid).GetAwaiter().GetResult();
+        return key == null ? null : ReadStrict<T>(key);
+    }
+
+    /// <summary>
+    /// Retrieves every stored object of the type, throwing when any of them can't be read in full
+    /// (bam.data.objects#39).  <see cref="RetrieveAll{T}"/> leaves such a row out, or returns it with the property
+    /// null; use this for a check that must fail closed, such as "is this handle or id already taken".
+    /// </summary>
+    /// <returns>Every stored object of the type.</returns>
+    /// <typeparam name="T">The object type.</typeparam>
+    /// <exception cref="UnreadableObjectDataException">A stored object can't be read in full.</exception>
+    public IEnumerable<T> RetrieveAllStrict<T>() where T : class, new()
+    {
+        IEnumerable<IObjectDataKey> keys = Indexer.GetAllKeysAsync(typeof(T)).GetAwaiter().GetResult();
+        List<T> results = new List<T>();
+        foreach (IObjectDataKey key in keys)
+        {
+            results.Add(ReadStrict<T>(key));
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Retrieves every stored object of the type, throwing when any of them can't be read in full
+    /// (bam.data.objects#39).
+    /// </summary>
+    /// <param name="type">The object type.</param>
+    /// <returns>Every stored object of the type.</returns>
+    /// <exception cref="UnreadableObjectDataException">A stored object can't be read in full.</exception>
+    public IEnumerable<object> RetrieveAllStrict(Type type)
+    {
+        Args.ThrowIfNull(type, nameof(type));
+        IEnumerable<IObjectDataKey> keys = Indexer.GetAllKeysAsync(type).GetAwaiter().GetResult();
+        List<object> results = new List<object>();
+        foreach (IObjectDataKey key in keys)
+        {
+            IObjectDataReadResult readResult = Reader.ReadObjectDataStrictAsync(key).GetAwaiter().GetResult();
+            object? data = readResult?.ObjectData?.Data;
+            if (data == null)
+            {
+                throw new UnreadableObjectDataException(key, null, "the read returned no object.");
+            }
+
+            results.Add(data);
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Scans every stored object of the type and returns those matching the predicate, throwing when any stored object
+    /// can't be read in full (bam.data.objects#39), rather than leaving it out of the scan.
+    /// </summary>
+    /// <param name="query">The predicate.</param>
+    /// <returns>The matching objects.</returns>
+    /// <typeparam name="T">The object type.</typeparam>
+    /// <exception cref="UnreadableObjectDataException">A stored object can't be read in full.</exception>
+    public IEnumerable<T> QueryStrict<T>(Func<T, bool> query) where T : class, new()
+    {
+        Args.ThrowIfNull(query, nameof(query));
+        return RetrieveAllStrict<T>().Where(query).ToList();
+    }
+
+    private T ReadStrict<T>(IObjectDataKey key) where T : class, new()
+    {
+        IObjectDataReadResult readResult = Reader.ReadObjectDataStrictAsync(key).GetAwaiter().GetResult();
+        if (readResult?.ObjectData?.Data is T typedData)
+        {
+            return typedData;
+        }
+
+        throw new UnreadableObjectDataException(key, null, $"the read didn't return a {typeof(T).Name}.");
     }
 
     /// <summary>

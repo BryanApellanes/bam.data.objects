@@ -38,4 +38,16 @@ public class ObjectDataReader : IObjectDataReader
             };
         }
     }
+
+    /// <inheritdoc />
+    public Task<IObjectDataReadResult> ReadObjectDataStrictAsync(IObjectDataKey dataKey)
+    {
+        Args.ThrowIfNull(dataKey, nameof(dataKey));
+        IObjectDataReadResult result = new ObjectDataReadResult()
+        {
+            ObjectData = ObjectDataStorageManager.ReadObjectStrict(dataKey),
+            Success = true
+        };
+        return Task.FromResult(result);
+    }
 }
