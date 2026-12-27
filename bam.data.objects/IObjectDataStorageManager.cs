@@ -207,6 +207,7 @@ public interface IObjectDataStorageManager
     /// read quietly, this throws <see cref="UnreadableObjectDataException"/>: for a pointer or value that can't be
     /// loaded, a pointer that names no value, a value that doesn't match its pointer or can't be decoded, and a
     /// property that has a stored revision but reads back empty. A property with no stored revision is left unset.
+    /// A refusal can be transient while the same object is being written; see <see cref="UnreadableObjectDataException"/>.
     /// </summary>
     /// <param name="objectDataKey">The key identifying the object to read.</param>
     /// <returns>The reconstructed object data.</returns>

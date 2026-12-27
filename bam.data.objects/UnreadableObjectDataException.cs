@@ -2,8 +2,14 @@ namespace Bam.Data.Objects;
 
 /// <summary>
 /// Thrown by a strict read when a stored object can't be read in full (bam.data.objects#39): a stored property's
-/// pointer or value can't be loaded, doesn't hold what was written, or reads back empty. The lenient read drops such a
-/// row or returns the property as null; a strict read refuses instead, so a check built on it fails closed.
+/// pointer or value can't be loaded, is damaged or doesn't match its pointer, or reads back empty. The lenient read
+/// drops such a row or returns the property as null; a strict read refuses instead, so a check built on it fails closed.
+/// <para>
+/// It detects damage, not tampering by someone who can write to the store. A refusal can also be transient: a read
+/// that meets a revision of the same object while it's being written, or a value being written for the first time,
+/// can be refused until the write finishes (BryanApellanes/bam.storage#14 makes slot writes atomic). Reading again
+/// tells the two apart; damage is refused every time.
+/// </para>
 /// </summary>
 public class UnreadableObjectDataException : Exception
 {

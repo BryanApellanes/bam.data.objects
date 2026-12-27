@@ -47,7 +47,8 @@ public class ObjectDataRepository : AsyncRepository
     /// <summary>
     /// Stores a new object and returns it with its key set.  Throws <see cref="ObjectDataWriteException"/> when the
     /// write fails, in whole or for any one property (bam.data.objects#11): a partial write is never reported as
-    /// success, and the object isn't added to the id index, so it doesn't show up in reads.
+    /// success.  The object isn't added to the id index, and the search-index entries made for it are removed before
+    /// the exception leaves, so it doesn't show up in reads or indexed queries.
     /// </summary>
     /// <param name="toCreate">The object to store.</param>
     /// <returns>The stored object.</returns>
@@ -64,7 +65,7 @@ public class ObjectDataRepository : AsyncRepository
         // Search-index before write: a crash between the two leaves a stale entry readers
         // verify-filter (harmless), instead of a stored row invisible to indexed queries.
         SearchIndexer.IndexAsync(objectData).GetAwaiter().GetResult();
-        WriteOrThrow(objectData);
+        WriteOrRollBackSearchIndex(objectData, id);
         Indexer.IndexAsync(objectData).GetAwaiter().GetResult();
 
         return toCreate;
@@ -82,7 +83,7 @@ public class ObjectDataRepository : AsyncRepository
         // Search-index before write: a crash between the two leaves a stale entry readers
         // verify-filter (harmless), instead of a stored row invisible to indexed queries.
         SearchIndexer.IndexAsync(objectData).GetAwaiter().GetResult();
-        WriteOrThrow(objectData);
+        WriteOrRollBackSearchIndex(objectData, id);
         Indexer.IndexAsync(objectData).GetAwaiter().GetResult();
 
         return toCreate;
@@ -182,7 +183,8 @@ public class ObjectDataRepository : AsyncRepository
     /// <para>
     /// Throws <see cref="ObjectDataWriteException"/> when the write fails, in whole or for any one property
     /// (bam.data.objects#11).  Properties written before the failure keep their new revision, so the stored object can
-    /// mix new and old values; updating again with the same state completes it.
+    /// mix new and old values, and indexed queries find it by the values that were written.  Updating again with the
+    /// same state completes it.
     /// </para>
     /// </summary>
     /// <param name="toUpdate">The object, carrying its full current state.</param>
@@ -198,6 +200,10 @@ public class ObjectDataRepository : AsyncRepository
         PropertyInfo keyProp = GetKeyProperty(typeof(T));
         keyProp?.SetValue(toUpdate, id);
 
+        // Index the new values before writing, as Create does: if the write fails part way, the properties it did
+        // write are still found by indexed queries (entries for values that didn't land are verify-filtered).
+        // Superseded entries are removed only once the write has succeeded.
+        SearchIndexer.IndexAsync(objectData).GetAwaiter().GetResult();
         WriteOrThrow(objectData);
         Indexer.IndexAsync(objectData).GetAwaiter().GetResult();
         SearchIndexer.ReindexAsync(previous, objectData).GetAwaiter().GetResult();
@@ -213,7 +219,8 @@ public class ObjectDataRepository : AsyncRepository
     /// <para>
     /// Throws <see cref="ObjectDataWriteException"/> when the write fails, in whole or for any one property
     /// (bam.data.objects#11).  Properties written before the failure keep their new revision, so the stored object can
-    /// mix new and old values; updating again with the same state completes it.
+    /// mix new and old values, and indexed queries find it by the values that were written.  Updating again with the
+    /// same state completes it.
     /// </para>
     /// </summary>
     /// <param name="toUpdate">The object, carrying its full current state.</param>
@@ -228,11 +235,45 @@ public class ObjectDataRepository : AsyncRepository
         PropertyInfo keyProp = GetKeyProperty(toUpdate.GetType());
         keyProp?.SetValue(toUpdate, id);
 
+        // Index the new values before writing, as Create does: if the write fails part way, the properties it did
+        // write are still found by indexed queries (entries for values that didn't land are verify-filtered).
+        // Superseded entries are removed only once the write has succeeded.
+        SearchIndexer.IndexAsync(objectData).GetAwaiter().GetResult();
         WriteOrThrow(objectData);
         Indexer.IndexAsync(objectData).GetAwaiter().GetResult();
         SearchIndexer.ReindexAsync(previous, objectData).GetAwaiter().GetResult();
 
         return toUpdate;
+    }
+
+    /// <summary>
+    /// Writes a new object; when the write fails, removes the search-index entries <c>Create</c> made for it before
+    /// rethrowing, so a failed create isn't returned by indexed queries.  The entries are left when an object is
+    /// already indexed under the same id: they may be that object's, and verify-on-read filters any that aren't.
+    /// The removal is best effort; the write's exception is what leaves.
+    /// </summary>
+    private void WriteOrRollBackSearchIndex(IObjectData objectData, ulong id)
+    {
+        try
+        {
+            WriteOrThrow(objectData);
+        }
+        catch (Exception)
+        {
+            try
+            {
+                if (Indexer.LookupAsync(objectData.TypeDescriptor.Type, id).GetAwaiter().GetResult() == null)
+                {
+                    SearchIndexer.RemoveAsync(objectData).GetAwaiter().GetResult();
+                }
+            }
+            catch (Exception rollbackException)
+            {
+                Log.Warn("Removing the search-index entries of a failed create of '{0}' failed: {1}", objectData.TypeDescriptor.Type.FullName!, rollbackException.Message);
+            }
+
+            throw;
+        }
     }
 
     /// <summary>
@@ -269,6 +310,7 @@ public class ObjectDataRepository : AsyncRepository
     /// <exception cref="UnreadableObjectDataException">The object is stored but a stored property can't be read.</exception>
     public T? RetrieveStrict<T>(string uuid) where T : class, new()
     {
+        Args.ThrowIfNullOrEmpty(uuid, nameof(uuid));
         IObjectDataKey? key = Indexer.LookupByUuidAsync(typeof(T), uuid).GetAwaiter().GetResult();
         return key == null ? null : ReadStrict<T>(key);
     }
@@ -307,14 +349,7 @@ public class ObjectDataRepository : AsyncRepository
         List<object> results = new List<object>();
         foreach (IObjectDataKey key in keys)
         {
-            IObjectDataReadResult readResult = Reader.ReadObjectDataStrictAsync(key).GetAwaiter().GetResult();
-            object? data = readResult?.ObjectData?.Data;
-            if (data == null)
-            {
-                throw new UnreadableObjectDataException(key, null, "the read returned no object.");
-            }
-
-            results.Add(data);
+            results.Add(ReadStrict(key, type));
         }
 
         return results;
@@ -336,13 +371,19 @@ public class ObjectDataRepository : AsyncRepository
 
     private T ReadStrict<T>(IObjectDataKey key) where T : class, new()
     {
+        return (T)ReadStrict(key, typeof(T));
+    }
+
+    private object ReadStrict(IObjectDataKey key, Type type)
+    {
         IObjectDataReadResult readResult = Reader.ReadObjectDataStrictAsync(key).GetAwaiter().GetResult();
-        if (readResult?.ObjectData?.Data is T typedData)
+        object? data = readResult?.ObjectData?.Data;
+        if (data != null && type.IsInstanceOfType(data))
         {
-            return typedData;
+            return data;
         }
 
-        throw new UnreadableObjectDataException(key, null, $"the read didn't return a {typeof(T).Name}.");
+        throw new UnreadableObjectDataException(key, null, $"the read didn't return a {type.Name}.");
     }
 
     /// <summary>

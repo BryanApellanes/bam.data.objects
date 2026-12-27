@@ -42,12 +42,20 @@ public class ObjectDataReader : IObjectDataReader
     /// <inheritdoc />
     public Task<IObjectDataReadResult> ReadObjectDataStrictAsync(IObjectDataKey dataKey)
     {
-        Args.ThrowIfNull(dataKey, nameof(dataKey));
-        IObjectDataReadResult result = new ObjectDataReadResult()
+        try
         {
-            ObjectData = ObjectDataStorageManager.ReadObjectStrict(dataKey),
-            Success = true
-        };
-        return Task.FromResult(result);
+            Args.ThrowIfNull(dataKey, nameof(dataKey));
+            IObjectDataReadResult result = new ObjectDataReadResult()
+            {
+                ObjectData = ObjectDataStorageManager.ReadObjectStrict(dataKey),
+                Success = true
+            };
+            return Task.FromResult(result);
+        }
+        catch (Exception ex)
+        {
+            // A faulted task, not a synchronous throw, so an awaiting caller observes it the usual way.
+            return Task.FromException<IObjectDataReadResult>(ex);
+        }
     }
 }

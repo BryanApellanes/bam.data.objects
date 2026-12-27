@@ -48,7 +48,12 @@ public class StrictObjectIoShould : UnitTestMenuContainer
             () => FaultingRepository(root, out manager),
             repository =>
             {
-                TestRepoData data = new TestRepoData { Name = "create-" + Guid.NewGuid().ToString("N"), Count = 41 };
+                // A healthy row first, so the type's search-index directories exist and the queries below go through the
+                // index rather than falling back to a scan.
+                repository.Create(new TestRepoData { Name = "seed-" + Guid.NewGuid().ToString("N"), Count = 40 });
+                long count = Random.Shared.NextInt64(1_000_000, long.MaxValue);
+                string name = "create-" + Guid.NewGuid().ToString("N");
+                TestRepoData data = new TestRepoData { Name = name, Count = count };
                 arm(manager);
                 ObjectDataWriteException? thrown = null;
                 try
@@ -63,7 +68,10 @@ public class StrictObjectIoShould : UnitTestMenuContainer
                 bool faultFired = manager.FailingRawSaves == 0 && manager.FailingPointerSaves == 0;
                 bool retrievable = repository.Retrieve<TestRepoData>(data.Id) is not null;
                 bool listed = repository.RetrieveAll<TestRepoData>().Any(row => row.Id == data.Id);
-                return new FailedWriteOutcome(faultFired, thrown is not null, thrown?.FailedProperties.Count ?? 0, thrown?.ObjectType, retrievable, listed);
+                bool indexed = ConfigureTestRegistry(root).Get<IObjectDataSearchIndexer>().HasIndex(typeof(TestRepoData), nameof(TestRepoData.Count));
+                int byCount = repository.Query<TestRepoData>(new Dictionary<string, object> { { nameof(TestRepoData.Count), count } }).Count();
+                int byName = repository.Query<TestRepoData>(new Dictionary<string, object> { { nameof(TestRepoData.Name), name } }).Count();
+                return new FailedWriteOutcome(faultFired, thrown is not null, thrown?.FailedProperties.Count ?? 0, thrown?.ObjectType, retrievable, listed, indexed, byCount + byName);
             })
         .TheTest
         .ShouldPass<FailedWriteOutcome>((because, outcome) =>
@@ -74,6 +82,8 @@ public class StrictObjectIoShould : UnitTestMenuContainer
             because.ItsTrue("and the object's type", outcome.ObjectType == typeof(TestRepoData));
             because.ItsTrue("the object isn't retrievable by id", !outcome.Retrievable);
             because.ItsTrue("nor listed", !outcome.Listed);
+            because.ItsTrue("the queries below go through the search index", outcome.Indexed);
+            because.ItsTrue($"nor returned by an indexed query on any of its values ({outcome.IndexedHits})", outcome.IndexedHits == 0);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -147,6 +157,137 @@ public class StrictObjectIoShould : UnitTestMenuContainer
             because.ItsTrue("the object write reports failure", !outcome.FailedSuccess);
             because.ItsTrue("and isn't complete", !outcome.FailedComplete);
             because.ItsTrue("a healthy write still reports success", outcome.HealthySuccess && outcome.HealthyComplete);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void FindAFailedUpdateByTheValuesItWrote()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(FindAFailedUpdateByTheValuesItWrote));
+        CleanDirectory(root);
+        FaultingObjectDataStorageManager manager = null!;
+
+        When.A<ObjectDataRepository>("updates an object while one pointer save fails, doesn't retry, then queries it through the search index (#40 review)",
+            () => FaultingRepository(root, out manager),
+            repository =>
+            {
+                TestRepoData created = repository.Create(new TestRepoData { Name = "before-" + Guid.NewGuid().ToString("N"), Count = Random.Shared.NextInt64(1_000_000, long.MaxValue) });
+                string newName = "after-" + Guid.NewGuid().ToString("N");
+                long newCount = Random.Shared.NextInt64(1_000_000, long.MaxValue);
+                created.Name = newName;
+                created.Count = newCount;
+                manager.FailingPointerSaves = 1;
+                bool threw = false;
+                try
+                {
+                    repository.Update(created);
+                }
+                catch (ObjectDataWriteException)
+                {
+                    threw = true;
+                }
+
+                TestRepoData? stored = repository.Retrieve<TestRepoData>(created.Id);
+                bool nameWritten = stored?.Name == newName;
+                bool countWritten = stored?.Count == newCount;
+                bool foundByName = repository.Query<TestRepoData>(new Dictionary<string, object> { { nameof(TestRepoData.Name), newName } }).Any(row => row.Id == created.Id);
+                bool foundByCount = repository.Query<TestRepoData>(new Dictionary<string, object> { { nameof(TestRepoData.Count), newCount } }).Any(row => row.Id == created.Id);
+                return new FailedUpdateIndexOutcome(threw, nameWritten, countWritten, foundByName, foundByCount);
+            })
+        .TheTest
+        .ShouldPass<FailedUpdateIndexOutcome>((because, outcome) =>
+        {
+            because.ItsTrue("the update throws", outcome.Threw);
+            because.ItsTrue("one of the two changed properties was written", outcome.NameWritten != outcome.CountWritten);
+            because.ItsTrue("an indexed query on the written name finds the row", !outcome.NameWritten || outcome.FoundByName);
+            because.ItsTrue("an indexed query on the written count finds the row", !outcome.CountWritten || outcome.FoundByCount);
+            because.ItsTrue("an indexed query on the value that wasn't written doesn't", (outcome.NameWritten || !outcome.FoundByName) && (outcome.CountWritten || !outcome.FoundByCount));
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void WriteAndReadSharedValuesConcurrently()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(WriteAndReadSharedValuesConcurrently));
+        CleanDirectory(root);
+
+        When.A<ObjectDataRepository>("creates and updates rows sharing values with rows another thread reads strictly (#40 review)",
+            () => ConfigureTestRegistry(root).Get<ObjectDataRepository>(),
+            repository =>
+            {
+                // The rows read share their Count values (0 and 1) with every row the writer creates and updates, so they
+                // all point at the same two content-addressed value files.
+                List<TestRepoData> targets = new List<TestRepoData>();
+                for (int i = 0; i < 6; i++)
+                {
+                    targets.Add(repository.Create(new TestRepoData { Name = "target-" + Guid.NewGuid().ToString("N"), Count = i % 2 }));
+                }
+
+                TimeSpan duration = TimeSpan.FromSeconds(3);
+                Task<ConcurrentCounts> writer = Task.Run(() =>
+                {
+                    int writes = 0;
+                    int failures = 0;
+                    System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+                    while (watch.Elapsed < duration)
+                    {
+                        try
+                        {
+                            TestRepoData row = repository.Create(new TestRepoData { Name = "writer-" + Guid.NewGuid().ToString("N"), Count = writes % 2 });
+                            row.Count = (writes + 1) % 2;
+                            repository.Update(row);
+                            writes += 2;
+                        }
+                        catch (ObjectDataWriteException)
+                        {
+                            failures++;
+                        }
+                    }
+
+                    return new ConcurrentCounts(writes, failures);
+                });
+                Task<ConcurrentCounts> reader = Task.Run(() =>
+                {
+                    int reads = 0;
+                    int refusals = 0;
+                    System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+                    while (watch.Elapsed < duration)
+                    {
+                        foreach (TestRepoData target in targets)
+                        {
+                            try
+                            {
+                                TestRepoData? read = repository.RetrieveStrict<TestRepoData>(target.Id);
+                                if (read?.Count != target.Count)
+                                {
+                                    refusals++;
+                                }
+                            }
+                            catch (UnreadableObjectDataException)
+                            {
+                                refusals++;
+                            }
+
+                            reads++;
+                        }
+                    }
+
+                    return new ConcurrentCounts(reads, refusals);
+                });
+                Task.WaitAll(writer, reader);
+                return new ConcurrencyOutcome(writer.Result.Done, writer.Result.Failed, reader.Result.Done, reader.Result.Failed);
+            })
+        .TheTest
+        .ShouldPass<ConcurrencyOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the writer wrote ({outcome.Writes})", outcome.Writes > 0);
+            because.ItsTrue($"without a failed write ({outcome.WriteFailures})", outcome.WriteFailures == 0);
+            because.ItsTrue($"the reader read ({outcome.Reads})", outcome.Reads > 0);
+            because.ItsTrue($"without a refusal or a wrong value ({outcome.Refusals})", outcome.Refusals == 0);
         })
         .SoBeHappy()
         .UnlessItFailed();
@@ -491,9 +632,15 @@ public class StrictObjectIoShould : UnitTestMenuContainer
 
     private sealed record StrictReads(string? ById, string? ByUuid, string? All, string? Query);
 
-    private sealed record FailedWriteOutcome(bool FaultFired, bool Threw, int FailedProperties, Type? ObjectType, bool Retrievable, bool Listed);
+    private sealed record FailedWriteOutcome(bool FaultFired, bool Threw, int FailedProperties, Type? ObjectType, bool Retrievable, bool Listed, bool Indexed, int IndexedHits);
 
     private sealed record FailedUpdateOutcome(bool FaultFired, bool Threw, int FailedProperties, bool RetryReadsBack);
+
+    private sealed record FailedUpdateIndexOutcome(bool Threw, bool NameWritten, bool CountWritten, bool FoundByName, bool FoundByCount);
+
+    private sealed record ConcurrentCounts(int Done, int Failed);
+
+    private sealed record ConcurrencyOutcome(int Writes, int WriteFailures, int Reads, int Refusals);
 
     private sealed record WriteResultOutcome(bool FailedSuccess, bool FailedComplete, bool HealthySuccess, bool HealthyComplete);
 

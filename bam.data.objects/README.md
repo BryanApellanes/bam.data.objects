@@ -55,11 +55,13 @@ When an object is archived all deleted objects are moved to the archive folder m
 To load an object by its key the property values are read from the dat files with the latest version:
 - `{root}/objects/name/space/type/{Ob/je/ct/Ke/y_}/{propertyName}/{version}/dat` - contains the hash of the raw data which holds the property value
 
-The default read is lenient: a row it can't read is left out of `RetrieveAll` and `Query`, and a property it can't read may come back null. A check that must fail closed, such as "is this handle already taken", uses the strict read instead (bam.data.objects#39): `ObjectDataRepository.RetrieveStrict`, `RetrieveAllStrict` and `QueryStrict` throw `UnreadableObjectDataException` when a stored property's pointer or value can't be loaded, doesn't hold what was written, or reads back empty.
+The default read is lenient: a row it can't read is left out of `RetrieveAll` and `Query`, and a property it can't read may come back null. A check that must fail closed, such as "is this handle already taken", uses the strict read instead (bam.data.objects#39): `ObjectDataRepository.RetrieveStrict`, `RetrieveAllStrict` and `QueryStrict` throw `UnreadableObjectDataException` when a stored property's pointer or value can't be loaded, is damaged or doesn't match its pointer, or reads back empty. A refusal can be transient while the same object is being written (until BryanApellanes/bam.storage#14 makes slot writes atomic); damage is refused on every read.
+
+Values are content-addressed and shared by every object holding the same content. A write reuses a value that is already stored and intact instead of rewriting it, so writes of one object don't disturb reads of another.
 
 ### Writing
 
-`ObjectDataRepository.Create` and `Update` throw `ObjectDataWriteException` when the write fails, in whole or for any one property (bam.data.objects#11). A failed create isn't indexed, so it doesn't show up in reads. A failed update can leave some properties at their new revision; updating again with the same state completes it.
+`ObjectDataRepository.Create` and `Update` throw `ObjectDataWriteException` when the write fails, in whole or for any one property (bam.data.objects#11). A failed create isn't added to the id index, and its search-index entries are removed, so it doesn't show up in reads or indexed queries. A failed update can leave some properties at their new revision; indexed queries find it by those values, and updating again with the same state completes it.
 
 ### Searching
 
