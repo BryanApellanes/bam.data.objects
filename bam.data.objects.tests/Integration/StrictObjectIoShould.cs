@@ -210,6 +210,79 @@ public class StrictObjectIoShould : UnitTestMenuContainer
     }
 
     [UnitTest]
+    public void ReuseAStoredValueWhileAReaderHoldsIt()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(ReuseAStoredValueWhileAReaderHoldsIt));
+        CleanDirectory(root);
+
+        When.A<ObjectDataRepository>("creates a row whose value is already stored while a reader holds that value file open (#40 review r2)",
+            () => ConfigureTestRegistry(root).Get<ObjectDataRepository>(),
+            repository =>
+            {
+                ServiceRegistry registry = ConfigureTestRegistry(root);
+                long shared = Random.Shared.NextInt64(1_000_000, long.MaxValue);
+                TestRepoData first = repository.Create(new TestRepoData { Name = "first-" + Guid.NewGuid().ToString("N"), Count = shared });
+                StoredPaths paths = PathsOf(registry, first, nameof(TestRepoData.Count), typeof(long));
+
+                // A reader holding the value open (read share only) refuses any rewrite of it, so this create succeeds only
+                // when the stored value is reused rather than saved again.
+                string? heldFailure = null;
+                using (new FileStream(paths.Value, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    try
+                    {
+                        repository.Create(new TestRepoData { Name = "second-" + Guid.NewGuid().ToString("N"), Count = shared });
+                    }
+                    catch (ObjectDataWriteException ex)
+                    {
+                        heldFailure = ex.Message;
+                    }
+                }
+
+                return new HeldValueOutcome(heldFailure);
+            })
+        .TheTest
+        .ShouldPass<HeldValueOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the create reuses the held value instead of failing ({outcome.Failure ?? "no failure"})", outcome.Failure is null);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RepairADamagedValueOnTheNextWrite()
+    {
+        string root = Path.Combine(Environment.CurrentDirectory, nameof(RepairADamagedValueOnTheNextWrite));
+        CleanDirectory(root);
+
+        When.A<ObjectDataRepository>("writes a value whose stored file is damaged, then reads the row that shared it (#40 review r2)",
+            () => ConfigureTestRegistry(root).Get<ObjectDataRepository>(),
+            repository =>
+            {
+                ServiceRegistry registry = ConfigureTestRegistry(root);
+                long shared = Random.Shared.NextInt64(1_000_000, long.MaxValue);
+                TestRepoData first = repository.Create(new TestRepoData { Name = "damaged-" + Guid.NewGuid().ToString("N"), Count = shared });
+                StoredPaths paths = PathsOf(registry, first, nameof(TestRepoData.Count), typeof(long));
+                File.WriteAllText(paths.Value, "}garbage{");
+                string? refusedBefore = Refusal(() => repository.RetrieveStrict<TestRepoData>(first.Id));
+
+                repository.Create(new TestRepoData { Name = "repairer-" + Guid.NewGuid().ToString("N"), Count = shared });
+                TestRepoData? repaired = repository.RetrieveStrict<TestRepoData>(first.Id);
+                return new RepairOutcome(refusedBefore, repaired?.Count == shared, File.ReadAllText(paths.Value) == shared.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            })
+        .TheTest
+        .ShouldPass<RepairOutcome>((because, outcome) =>
+        {
+            because.ItsTrue($"the damaged value is refused first ({outcome.RefusedBefore ?? "no refusal"})", outcome.RefusedBefore == nameof(TestRepoData.Count));
+            because.ItsTrue("after the next write of the same value, the first row reads strictly again", outcome.ReadsBack);
+            because.ItsTrue("with the value file written over", outcome.FileRepaired);
+        })
+        .SoBeHappy()
+        .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void WriteAndReadSharedValuesConcurrently()
     {
         string root = Path.Combine(Environment.CurrentDirectory, nameof(WriteAndReadSharedValuesConcurrently));
@@ -532,13 +605,18 @@ public class StrictObjectIoShould : UnitTestMenuContainer
 
     private static StoredPaths PathsOf(ServiceRegistry registry, TestRepoData data)
     {
+        return PathsOf(registry, data, nameof(TestRepoData.Name), typeof(string));
+    }
+
+    private static StoredPaths PathsOf(ServiceRegistry registry, TestRepoData data, string propertyName, Type propertyType)
+    {
         IObjectDataStorageManager storage = registry.Get<IObjectDataStorageManager>();
         IObjectDataFactory factory = registry.Get<IObjectDataFactory>();
         IPropertyDescriptor name = new PropertyDescriptor
         {
             ObjectDataKey = factory.GetObjectData(data).GetObjectKey(),
-            PropertyName = nameof(TestRepoData.Name),
-            PropertyType = typeof(string)
+            PropertyName = propertyName,
+            PropertyType = propertyType
         };
         string pointer = storage.GetLatestPropertyStorageRevisionSlot(name).FullName!;
         string hash = File.ReadAllText(pointer).Trim();
@@ -639,6 +717,10 @@ public class StrictObjectIoShould : UnitTestMenuContainer
     private sealed record FailedUpdateIndexOutcome(bool Threw, bool NameWritten, bool CountWritten, bool FoundByName, bool FoundByCount);
 
     private sealed record ConcurrentCounts(int Done, int Failed);
+
+    private sealed record HeldValueOutcome(string? Failure);
+
+    private sealed record RepairOutcome(string? RefusedBefore, bool ReadsBack, bool FileRepaired);
 
     private sealed record ConcurrencyOutcome(int Writes, int WriteFailures, int Reads, int Refusals);
 

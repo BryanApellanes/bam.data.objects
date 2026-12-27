@@ -4,6 +4,11 @@ namespace Bam.Data.Objects;
 /// Thrown when an object write doesn't complete: the writer reported a failure, or one of the object's property writes
 /// failed (bam.data.objects#11). A repository throws it rather than return the object, so a caller can't take a
 /// partial write for a successful one.
+/// <para>
+/// A failure can be transient: two writers saving the same value for the first time at once can collide on its file
+/// (BryanApellanes/bam.storage#14). Writing the same object again is safe; it writes the properties that are missing
+/// and completes the object.
+/// </para>
 /// </summary>
 public class ObjectDataWriteException : Exception
 {

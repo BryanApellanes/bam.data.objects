@@ -57,7 +57,7 @@ To load an object by its key the property values are read from the dat files wit
 
 The default read is lenient: a row it can't read is left out of `RetrieveAll` and `Query`, and a property it can't read may come back null. A check that must fail closed, such as "is this handle already taken", uses the strict read instead (bam.data.objects#39): `ObjectDataRepository.RetrieveStrict`, `RetrieveAllStrict` and `QueryStrict` throw `UnreadableObjectDataException` when a stored property's pointer or value can't be loaded, is damaged or doesn't match its pointer, or reads back empty. A refusal can be transient while the same object is being written (until BryanApellanes/bam.storage#14 makes slot writes atomic); damage is refused on every read.
 
-Values are content-addressed and shared by every object holding the same content. A write reuses a value that is already stored and intact instead of rewriting it, so writes of one object don't disturb reads of another.
+Values are content-addressed and shared by every object holding the same content. A write reuses a value that is already stored and intact instead of rewriting it, so a write of a value that's already stored doesn't disturb other objects' reads or writes of it. Two writers saving the same value for the first time at once can still collide; one of them throws `ObjectDataWriteException`, and writing that object again is safe (BryanApellanes/bam.storage#14).
 
 ### Writing
 

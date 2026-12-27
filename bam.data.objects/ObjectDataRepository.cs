@@ -202,7 +202,8 @@ public class ObjectDataRepository : AsyncRepository
 
         // Index the new values before writing, as Create does: if the write fails part way, the properties it did
         // write are still found by indexed queries (entries for values that didn't land are verify-filtered).
-        // Superseded entries are removed only once the write has succeeded.
+        // Superseded entries are removed once a write succeeds. After a failed update, the retry's "previous" is the
+        // partly updated row, so the original value's entry can stay behind; verify-on-read filters it.
         SearchIndexer.IndexAsync(objectData).GetAwaiter().GetResult();
         WriteOrThrow(objectData);
         Indexer.IndexAsync(objectData).GetAwaiter().GetResult();
@@ -237,7 +238,8 @@ public class ObjectDataRepository : AsyncRepository
 
         // Index the new values before writing, as Create does: if the write fails part way, the properties it did
         // write are still found by indexed queries (entries for values that didn't land are verify-filtered).
-        // Superseded entries are removed only once the write has succeeded.
+        // Superseded entries are removed once a write succeeds. After a failed update, the retry's "previous" is the
+        // partly updated row, so the original value's entry can stay behind; verify-on-read filters it.
         SearchIndexer.IndexAsync(objectData).GetAwaiter().GetResult();
         WriteOrThrow(objectData);
         Indexer.IndexAsync(objectData).GetAwaiter().GetResult();
